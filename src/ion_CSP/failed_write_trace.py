@@ -1,8 +1,8 @@
-"""Offline candidate supervisor and bounded parser for failed VASP writes.
+"""Bounded, opt-in local VASP failed-write tracing and evidence parsing.
 
-This module is deliberately not wired into a launcher.  Callers must gate it
-to the reviewed local context.  Raw strace output is private scratch and must
-be removed by the scope-external worker after the task scope is empty.
+The VASP shell wrappers invoke this module only when explicitly enabled in a
+reviewed local profile. Raw strace output is private scratch and must be
+removed by the scope-external worker after the task scope is empty.
 """
 
 from __future__ import annotations
@@ -32,6 +32,8 @@ MAX_TRACE_LINE_BYTES = 16 * 1024
 MAX_EVENTS = 128
 MAX_RANK_SCAN = 128
 MAX_PATH_CHARS = 1024
+TASK_ROOT_ENV = "ION_CSP_FAILED_WRITE_TASK_ROOT"
+TRACE_SCHEMA = "ion-csp-failed-write-trace-v2"
 _TOKEN_RE = re.compile(r"^[0-9a-f]{32}$")
 _RANK_RE = re.compile(
     r"^r-([0-9a-f]{32})-(0|[1-3])-p([1-9][0-9]{0,9})-"
@@ -49,28 +51,405 @@ _TARGET_SYSCALLS = frozenset(
 )
 
 
-def _safe_path(raw: str, stage_dir: Path) -> tuple[str | None, str]:
-    """Return a bounded stage-relative path; never expose outside paths."""
-    raw = raw.replace("\\x00", "")
-    raw = "".join(ch if ch >= " " and ch != "\x7f" else "?" for ch in raw)
-    if len(raw) > MAX_PATH_CHARS:
-        return None, "path_overlong"
-    deleted = raw.endswith(" (deleted)")
-    if deleted:
-        raw = raw[: -len(" (deleted)")]
+def _strict_path_text(value: os.PathLike[str] | str) -> str | None:
     try:
-        path = Path(raw)
-        root = stage_dir.resolve(strict=True)
-        candidate = path if path.is_absolute() else root / path
-        resolved_parent = candidate.parent.resolve(strict=False)
-        resolved = resolved_parent / candidate.name
-        rel = resolved.relative_to(root)
-    except (OSError, ValueError, RuntimeError):
-        return None, "path_outside_stage"
-    value = rel.as_posix()
-    if not value or value == "." or value.startswith("../"):
-        return None, "path_outside_stage"
-    return value + (" (deleted)" if deleted else ""), "stage_relative"
+        text = os.fspath(value)
+        if not isinstance(text, str):
+            return None
+        text.encode("utf-8", "strict")
+    except (TypeError, ValueError, UnicodeError):
+        return None
+    if not text or len(text) > MAX_PATH_CHARS or any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
+        return None
+    return text
+
+
+def _absolute_components(path: str) -> tuple[str, ...] | None:
+    if not path.startswith("/") or path.startswith("//"):
+        return None
+    if not path or path == "/":
+        return None
+    components = path[1:].split("/")
+    if any(component in {"", ".", ".."} for component in components):
+        return None
+    return tuple(components)
+
+
+def _same_directory(left: os.stat_result, right: os.stat_result) -> bool:
+    return (
+        stat.S_ISDIR(left.st_mode)
+        and stat.S_ISDIR(right.st_mode)
+        and (left.st_dev, left.st_ino) == (right.st_dev, right.st_ino)
+    )
+
+
+class _PathScope:
+    """Identity-anchored task and stage directory handles for FD path checks."""
+
+    def __init__(
+        self,
+        task_root: os.PathLike[str] | str | None,
+        stage_dir: os.PathLike[str] | str,
+    ) -> None:
+        self.root_path: str | None = None
+        self.stage_path: str | None = None
+        self.root_components: tuple[str, ...] = ()
+        self.stage_components: tuple[str, ...] = ()
+        self.root_fd: int | None = None
+        self.stage_chain: list[tuple[int, str, int, os.stat_result]] = []
+        self.stage_fd: int | None = None
+        self.valid = False
+        self.state = "resolution_unavailable"
+        self._closed = False
+        self._initialize(task_root, stage_dir)
+
+    def _walk(
+        self, components: Sequence[str], *, keep: bool = False
+    ) -> tuple[list[tuple[int, str, int, os.stat_result]] | None, str | None]:
+        if self.root_fd is None:
+            return None, "resolution_unavailable"
+        chain: list[tuple[int, str, int, os.stat_result]] = []
+        parent_fd = self.root_fd
+        flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        for component in components:
+            try:
+                child_fd = os.open(component, flags, dir_fd=parent_fd)
+            except OSError:
+                self._close_chain(chain)
+                return None, "resolution_unavailable"
+            try:
+                child_stat = os.fstat(child_fd)
+                named_stat = os.stat(component, dir_fd=parent_fd, follow_symlinks=False)
+            except OSError:
+                os.close(child_fd)
+                self._close_chain(chain)
+                return None, "identity_changed"
+            if not _same_directory(child_stat, named_stat):
+                os.close(child_fd)
+                self._close_chain(chain)
+                return None, "identity_changed"
+            chain.append((parent_fd, component, child_fd, child_stat))
+            parent_fd = child_fd
+        if not keep:
+            return chain, None
+        return chain, None
+
+    @staticmethod
+    def _close_chain(chain: Sequence[tuple[int, str, int, os.stat_result]]) -> None:
+        for _parent_fd, _component, child_fd, _expected in reversed(chain):
+            try:
+                os.close(child_fd)
+            except OSError:
+                pass
+
+    def _verify_chain(
+        self, chain: Sequence[tuple[int, str, int, os.stat_result]]
+    ) -> bool:
+        try:
+            for parent_fd, component, child_fd, expected in chain:
+                opened = os.fstat(child_fd)
+                named = os.stat(component, dir_fd=parent_fd, follow_symlinks=False)
+                if not _same_directory(opened, expected) or not _same_directory(named, expected):
+                    return False
+        except OSError:
+            return False
+        return True
+
+    def _verify_root(self) -> bool:
+        if self.root_fd is None or self.root_path is None:
+            return False
+        try:
+            opened = os.fstat(self.root_fd)
+            named = os.lstat(self.root_path)
+        except OSError:
+            return False
+        return (
+            _same_directory(opened, named)
+            and opened.st_uid == os.geteuid()
+            and named.st_uid == os.geteuid()
+            and not opened.st_mode & 0o077
+            and not named.st_mode & 0o077
+        )
+
+    def _verify_stage(self) -> bool:
+        if self.stage_path is None or self.stage_fd is None:
+            return False
+        if not self._verify_chain(self.stage_chain):
+            return False
+        try:
+            opened = os.fstat(self.stage_fd)
+            named = os.lstat(self.stage_path)
+        except OSError:
+            return False
+        return (
+            _same_directory(opened, named)
+            and opened.st_uid == os.geteuid()
+            and named.st_uid == os.geteuid()
+            and not opened.st_mode & 0o077
+            and not named.st_mode & 0o077
+        )
+
+    def _initialize(
+        self,
+        task_root: os.PathLike[str] | str | None,
+        stage_dir: os.PathLike[str] | str,
+    ) -> None:
+        if task_root is None:
+            task_root = os.environ.get(TASK_ROOT_ENV)
+        root_text = _strict_path_text(task_root) if task_root is not None else None
+        stage_text = _strict_path_text(stage_dir)
+        if root_text is None or stage_text is None:
+            return
+        if not root_text.startswith("/") or root_text.startswith("//"):
+            return
+        root_text = root_text.rstrip("/")
+        root_components = _absolute_components(root_text)
+        if root_components is None:
+            return
+        try:
+            stage_abs = os.path.abspath(stage_text)
+        except (OSError, ValueError):
+            return
+        stage_components = _absolute_components(stage_abs)
+        if stage_components is None or stage_components[: len(root_components)] != root_components:
+            return
+        root_path = "/" + "/".join(root_components)
+        flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+        root_fd: int | None = None
+        try:
+            before = os.lstat(root_path)
+            if (not stat.S_ISDIR(before.st_mode) or before.st_uid != os.geteuid()
+                    or before.st_mode & 0o077):
+                return
+            root_fd = os.open(root_path, flags)
+            opened = os.fstat(root_fd)
+            if not _same_directory(opened, before):
+                os.close(root_fd)
+                root_fd = None
+                self.state = "identity_changed"
+                return
+        except OSError:
+            if root_fd is not None:
+                os.close(root_fd)
+            return
+
+        self.root_path = root_path
+        self.stage_path = stage_abs
+        self.root_components = root_components
+        self.stage_components = stage_components[len(root_components):]
+        self.root_fd = root_fd
+        self.state = "resolution_unavailable"
+        chain, state = self._walk(self.stage_components, keep=True)
+        if chain is None:
+            if state == "identity_changed":
+                self.state = state
+            return
+        self.stage_chain = chain
+        self.stage_fd = chain[-1][2] if chain else root_fd
+        if not self._verify_root() or not self._verify_stage():
+            self.state = "identity_changed"
+            return
+        self.valid = True
+        self.state = "verified"
+
+    def verify(self) -> bool:
+        if not self.valid or self.state != "verified":
+            return False
+        if not self._verify_root() or not self._verify_stage():
+            self.valid = False
+            self.state = "identity_changed"
+            return False
+        return True
+
+    def _verify_candidate_chain(
+        self, chain: Sequence[tuple[int, str, int, os.stat_result]]
+    ) -> bool:
+        if not self.verify() or not self._verify_chain(chain):
+            self.valid = False
+            self.state = "identity_changed"
+            return False
+        return True
+
+    def resolve(self, path: str | None, *, deleted: bool = False) -> tuple[str | None, str, str | None, str]:
+        if not self.valid:
+            return None, self.state, None, "unverified_or_deleted"
+        if not self.verify():
+            return None, "identity_changed", None, "unverified_or_deleted"
+        if path is None:
+            return None, "resolution_unavailable", None, "unverified_or_deleted"
+        if len(path) > MAX_PATH_CHARS:
+            return None, "resolution_unavailable", None, "unverified_or_deleted"
+        try:
+            path.encode("utf-8", "strict")
+        except UnicodeError:
+            return None, "resolution_unavailable", None, "unverified_or_deleted"
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in path):
+            return None, "resolution_unavailable", None, "unverified_or_deleted"
+        if not path.startswith("/"):
+            components = path.split("/")
+            state = "relative_escape" if ".." in components else "relative_annotation"
+            return None, state, None, "unverified_or_deleted"
+        if path.startswith("//"):
+            return None, "resolution_unavailable", None, "unverified_or_deleted"
+        components = path[1:].split("/")
+        if ".." in components:
+            return None, "relative_escape", None, "unverified_or_deleted"
+        if any(component in {"", "."} for component in components):
+            return None, "resolution_unavailable", None, "unverified_or_deleted"
+        if tuple(components[: len(self.root_components)]) != self.root_components:
+            return None, "outside_allowlist", None, "unverified_or_deleted"
+        relative = tuple(components[len(self.root_components):])
+        if not relative:
+            return None, "resolution_unavailable", None, "unverified_or_deleted"
+        in_stage = (
+            len(relative) > len(self.stage_components)
+            and relative[: len(self.stage_components)] == self.stage_components
+        )
+        if in_stage:
+            output_components = relative[len(self.stage_components):]
+            scope = "stage"
+        else:
+            output_components = relative
+            scope = "task_root"
+        if not output_components or any(component in {"", ".", ".."} for component in output_components):
+            return None, "resolution_unavailable", None, "unverified_or_deleted"
+
+        parent_components = relative[:-1]
+        chain, state = self._walk(parent_components)
+        if chain is None:
+            if state == "identity_changed":
+                self.valid = False
+                self.state = "identity_changed"
+            return None, state or "resolution_unavailable", None, "unverified_or_deleted"
+        leaf_name = relative[-1]
+        leaf_state = "unverified_or_deleted"
+        result_state = "stage_relative" if scope == "stage" else "task_relative"
+        try:
+            if not self._verify_candidate_chain(chain):
+                return None, "identity_changed", None, leaf_state
+            parent_fd = chain[-1][2] if chain else self.root_fd
+            if parent_fd is None:
+                return None, "resolution_unavailable", None, leaf_state
+            try:
+                leaf_stat = os.stat(leaf_name, dir_fd=parent_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                leaf_stat = None
+            except OSError:
+                return None, "resolution_unavailable", None, leaf_state
+            if leaf_stat is not None:
+                if stat.S_ISLNK(leaf_stat.st_mode) or not stat.S_ISREG(leaf_stat.st_mode):
+                    return None, "resolution_unavailable", None, leaf_state
+                if not deleted:
+                    # O_PATH witnesses inode identity without opening a
+                    # substituted device/FIFO for I/O or reading content.
+                    flags = os.O_PATH | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+                    try:
+                        leaf_fd = os.open(leaf_name, flags, dir_fd=parent_fd)
+                    except PermissionError:
+                        leaf_fd = None
+                    except FileNotFoundError:
+                        leaf_fd = None
+                    except OSError:
+                        return None, "identity_changed", None, leaf_state
+                    if leaf_fd is not None:
+                        try:
+                            opened_leaf = os.fstat(leaf_fd)
+                        finally:
+                            os.close(leaf_fd)
+                        if not stat.S_ISREG(opened_leaf.st_mode) or (
+                            opened_leaf.st_dev, opened_leaf.st_ino
+                        ) != (leaf_stat.st_dev, leaf_stat.st_ino):
+                            return None, "identity_changed", None, leaf_state
+                        leaf_state = "present_regular"
+            if not self._verify_candidate_chain(chain):
+                return None, "identity_changed", None, "unverified_or_deleted"
+        finally:
+            self._close_chain(chain)
+        return "/".join(output_components), result_state, scope, leaf_state
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._close_chain(self.stage_chain)
+        if self.root_fd is not None:
+            try:
+                os.close(self.root_fd)
+            except OSError:
+                pass
+        self._closed = True
+
+
+def _decode_strace_path(raw: str) -> str | None:
+    """Decode only recognized C-style strace escapes into strict UTF-8 text."""
+    output = bytearray()
+    simple_escapes = {
+        "a": 0x07, "b": 0x08, "f": 0x0C, "n": 0x0A,
+        "r": 0x0D, "t": 0x09, "v": 0x0B,
+        "\\": 0x5C, '"': 0x22, "'": 0x27,
+    }
+    index = 0
+    try:
+        while index < len(raw):
+            char = raw[index]
+            if char != "\\":
+                output.extend(char.encode("utf-8", "strict"))
+                index += 1
+                continue
+            index += 1
+            if index >= len(raw):
+                return None
+            escape = raw[index]
+            if escape in simple_escapes:
+                output.append(simple_escapes[escape])
+                index += 1
+                continue
+            if escape == "x" and index + 2 < len(raw) and re.fullmatch(r"[0-9a-fA-F]{2}", raw[index + 1:index + 3]):
+                output.append(int(raw[index + 1:index + 3], 16))
+                index += 3
+                continue
+            octal = re.match(r"[0-7]{3}", raw[index:index + 3])
+            if octal:
+                value = int(octal.group(0), 8)
+                if value > 0xFF:
+                    return None
+                output.append(value)
+                index += 3
+                continue
+            return None
+        decoded = output.decode("utf-8", "strict")
+    except (UnicodeError, ValueError):
+        return None
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in decoded):
+        return None
+    return decoded
+
+
+def _first_fd_path(args: str) -> tuple[int | None, str | None, bool, str]:
+    """Parse one complete absolute-capable strace -y descriptor annotation."""
+    match = re.match(r"\s*(?P<fd>[0-9]{1,10})<", args)
+    if not match:
+        return None, None, False, "fd_path_unavailable"
+    end = args.find(">", match.end())
+    if end < 0:
+        return None, None, False, "resolution_unavailable"
+    raw = args[match.end():end]
+    if "<" in raw or "\\x00" in raw:
+        return None, None, False, "resolution_unavailable"
+    tail = args[end + 1:]
+    suffix_deleted = tail.startswith("(deleted)")
+    if suffix_deleted:
+        tail = tail[len("(deleted)"):]
+    if tail and tail[0] not in {",", ")"}:
+        return None, None, False, "resolution_unavailable"
+    if "(deleted)" in tail or (suffix_deleted and raw.endswith(" (deleted)")):
+        return None, None, False, "resolution_unavailable"
+    deleted = suffix_deleted or raw.endswith(" (deleted)")
+    if raw.endswith(" (deleted)"):
+        raw = raw[:-len(" (deleted)")]
+    decoded = _decode_strace_path(raw)
+    if decoded is None:
+        return None, None, False, "resolution_unavailable"
+    return int(match.group("fd")), decoded, deleted, "observed"
 
 
 def rank_pid_mapping(stage_dir: os.PathLike[str] | str, token: str) -> tuple[dict[int, int], str]:
@@ -116,14 +495,6 @@ def rank_pid_mapping(stage_dir: os.PathLike[str] | str, token: str) -> tuple[dic
         return mapping, "complete"
     finally:
         os.close(directory_fd)
-
-
-def _first_fd_path(args: str) -> str | None:
-    # strace -y renders the first descriptor as N<path>; accept only that form.
-    match = re.match(r"\s*[0-9]{1,10}<(?P<path>[^>]*)>(?P<deleted>\(deleted\))?", args)
-    if not match:
-        return None
-    return match.group("path") + (" (deleted)" if match.group("deleted") else "")
 
 
 def _argument_list(args: str) -> list[str]:
@@ -174,8 +545,10 @@ def parse_trace(
     source: bytes | str | os.PathLike[str],
     *,
     stage_dir: os.PathLike[str] | str,
+    task_root: os.PathLike[str] | str | None = None,
     pid_to_rank: dict[int, int] | None = None,
     truncated: bool = False,
+    _path_scope: _PathScope | None = None,
 ) -> dict[str, Any]:
     """Parse synthetic or private strace data into a bounded evidence summary.
 
@@ -208,12 +581,16 @@ def parse_trace(
         truncated = True
     if data and not data.endswith(b"\n"):
         truncated = True
+    owns_path_scope = _path_scope is None
+    path_scope = _path_scope or _PathScope(task_root, stage_dir)
     mapping = pid_to_rank or {}
     # The trace can contain many routine ENOSPC/EIO failures before the
     # EFBIG/SIGXFSZ evidence of interest.  Count every recognized failure, but
     # retain only bounded EFBIG candidates and SIGXFSZ PIDs.
     candidates: dict[tuple[Any, ...], dict[str, Any]] = {}
     candidate_duplicates: dict[tuple[Any, ...], int] = {}
+    candidate_keys_by_pid: dict[int, set[tuple[Any, ...]]] = {}
+    candidate_signaled_after: set[tuple[Any, ...]] = set()
     signal_pids: set[int] = set()
     failed_writes_observed = 0
     efbig_observed = 0
@@ -239,7 +616,11 @@ def parse_trace(
         if len(raw_line) > MAX_TRACE_LINE_BYTES:
             overlong = True
             continue
-        line = raw_line.decode("utf-8", "replace")
+        try:
+            line = raw_line.decode("utf-8", "strict")
+        except UnicodeDecodeError:
+            malformed = True
+            continue
         prefix = _PREFIX_RE.match(line)
         if not prefix:
             # An unrecognized line can hide a relevant failure.  Never certify
@@ -254,13 +635,15 @@ def parse_trace(
             if pid is None:
                 signal_omitted += 1
                 malformed = True
-            elif pid in signal_pids:
-                signal_deduplicated += 1
-            elif len(signal_pids) < MAX_EVENTS:
-                signal_pids.add(pid)
             else:
-                signal_omitted += 1
-                relevant_overflow = True
+                if pid in signal_pids:
+                    signal_deduplicated += 1
+                elif len(signal_pids) < MAX_EVENTS:
+                    signal_pids.add(pid)
+                else:
+                    signal_omitted += 1
+                    relevant_overflow = True
+                candidate_signaled_after.update(candidate_keys_by_pid.get(pid, set()))
             continue
         parsed = _SYS_RE.match(body)
         if not parsed or parsed.group("name") not in _TARGET_SYSCALLS:
@@ -281,10 +664,18 @@ def parse_trace(
         if err != "EFBIG":
             continue
         efbig_observed += 1
-        fd_path = _first_fd_path(args) if name not in {"truncate"} else None
-        safe_path, path_state = _safe_path(fd_path, Path(stage_dir)) if fd_path is not None else (None, "fd_path_unavailable")
-        fd_match = re.match(r"\s*([0-9]{1,10})(?:<|,)", args)
-        fd = int(fd_match.group(1)) if fd_match else None
+        if name != "truncate":
+            fd, fd_path, deleted, annotation_state = _first_fd_path(args)
+        else:
+            fd, fd_path, deleted, annotation_state = None, None, False, "fd_path_unavailable"
+        if annotation_state == "observed":
+            safe_path, path_state, path_scope_label, leaf_state = path_scope.resolve(
+                fd_path, deleted=deleted
+            )
+        else:
+            safe_path, path_state, path_scope_label, leaf_state = (
+                None, annotation_state, None, "unverified_or_deleted"
+            )
         row = {
             "kind": "failed_write", "pid": pid, "timestamp": timestamp,
             "syscall": name, "errno": err,
@@ -292,30 +683,41 @@ def parse_trace(
             "requested_bytes": _requested_bytes(name, args),
             "requested_units": "iovecs" if name in {"writev", "pwritev", "pwritev2"} else "bytes",
             "path": safe_path, "path_state": path_state,
+            "path_scope": path_scope_label, "leaf_state": leaf_state,
             "size_state": "size_unavailable",
         }
-        # Keep paths outside the stage private, but distinguish them internally
-        # so two different unsafe paths cannot collapse into one candidate.
-        path_fingerprint = (
-            hashlib.sha256(fd_path.encode("utf-8", "replace")).digest()
-            if fd_path is not None and path_state != "stage_relative" else None
-        )
-        key = (pid, name, fd, safe_path, path_state, path_fingerprint)
+        key = (pid, name, fd, safe_path, path_state, path_scope_label, leaf_state)
         if key in candidates:
             candidate_duplicates[key] += 1
             efbig_deduplicated += 1
         elif len(candidates) < MAX_EVENTS:
             candidates[key] = row
             candidate_duplicates[key] = 0
+            candidate_keys_by_pid.setdefault(pid, set()).add(key)
         else:
             efbig_omitted += 1
             relevant_overflow = True
+
+    # Keep every path claim fail-closed if the task/stage identity changed at
+    # any point while the trace was being inspected.
+    if path_scope.state == "identity_changed":
+        for event in candidates.values():
+            event["path"] = None
+            event["path_state"] = "identity_changed"
+            event["path_scope"] = None
+            event["leaf_state"] = "unverified_or_deleted"
+    elif path_scope.valid and not path_scope.verify():
+        for event in candidates.values():
+            event["path"] = None
+            event["path_state"] = "identity_changed"
+            event["path_scope"] = None
+            event["leaf_state"] = "unverified_or_deleted"
 
     candidate_rows: list[dict[str, Any]] = []
     candidate_keys = list(candidates)
     for event in candidates.values():
         row = dict(event)
-        row["sigxfsz_seen"] = row["pid"] in signal_pids
+        row["sigxfsz_seen"] = candidate_keys[len(candidate_rows)] in candidate_signaled_after
         rank = mapping.get(row["pid"])
         if rank is not None:
             row["rank"] = rank
@@ -325,11 +727,12 @@ def parse_trace(
     # signal.  Ignoring it could falsely certify a different file descriptor.
     mapping_valid = set(mapping.values()) == {0, 1, 2, 3} and len(mapping) == 4
     confirmed = (
-        len(candidate_rows) == 1
+        efbig_observed == 1
+        and len(candidate_rows) == 1
         and candidate_rows[0]["sigxfsz_seen"]
         and candidate_rows[0].get("rank") in {0, 1, 2, 3}
         and candidate_rows[0]["path"] is not None
-        and candidate_rows[0]["path_state"] == "stage_relative"
+        and candidate_rows[0]["path_state"] in {"stage_relative", "task_relative"}
     )
     events_observed = efbig_observed + sigxfsz_observed
     events_retained = len(candidate_rows) + len(signal_rows)
@@ -337,7 +740,7 @@ def parse_trace(
     events_deduplicated = efbig_deduplicated + signal_deduplicated
     parse_ambiguous = bool(
         truncated or overlong or malformed or relevant_overflow or events_omitted
-        or len(candidate_rows) > 1
+        or len(candidate_rows) > 1 or efbig_observed != 1
     )
     if truncated or overlong or malformed or relevant_overflow or events_omitted:
         status = "offender_unconfirmed"
@@ -346,7 +749,9 @@ def parse_trace(
     else:
         status = "offender_unconfirmed"
     summary: dict[str, Any] = {
-        "schema": "ion-csp-failed-write-trace-v1",
+        "schema": TRACE_SCHEMA,
+        "compatibility": "v1-summary-fields-preserved; path-and-confirmation-semantics-v2",
+        "status_semantics": "one_efbig_then_same_pid_sigxfsz_v2",
         "status": status,
         "trace_truncated": bool(truncated),
         "trace_overlong_line": bool(overlong),
@@ -371,7 +776,7 @@ def parse_trace(
     # public summary budget.
     while len(encoded) > MAX_SUMMARY_BYTES and summary["events"]:
         removed_key = candidate_keys[len(summary["events"]) - 1]
-        removed = summary["events"].pop()
+        summary["events"].pop()
         duplicates = candidate_duplicates[removed_key]
         efbig_deduplicated -= duplicates
         efbig_omitted += 1 + duplicates
@@ -392,7 +797,9 @@ def parse_trace(
         # The fixed metadata and capped PID list should fit.  If a future field
         # unexpectedly breaks that invariant, fail closed with a compact row.
         summary = {
-            "schema": "ion-csp-failed-write-trace-v1",
+            "schema": TRACE_SCHEMA,
+            "compatibility": "v1-summary-fields-preserved; path-and-confirmation-semantics-v2",
+            "status_semantics": "one_efbig_then_same_pid_sigxfsz_v2",
             "status": "offender_unconfirmed",
             "trace_truncated": bool(truncated),
             "trace_overlong_line": bool(overlong),
@@ -413,6 +820,8 @@ def parse_trace(
             "summary_truncated": True,
         }
         encoded = json.dumps(summary, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+    if owns_path_scope:
+        path_scope.close()
     return summary
 
 
@@ -497,6 +906,7 @@ def supervise(
     argv: Sequence[str],
     *,
     stage_dir: os.PathLike[str] | str,
+    task_root: os.PathLike[str] | str | None = None,
     token: str,
     watch_interval: float = WATCH_INTERVAL_SECONDS,
 ) -> dict[str, Any]:
@@ -511,17 +921,27 @@ def supervise(
         raise ValueError("invalid watch interval")
     if not _TOKEN_RE.fullmatch(token):
         raise ValueError("invalid diagnostic token")
+    path_scope = _PathScope(task_root, stage_dir)
+    if not path_scope.valid:
+        path_scope.close()
+        raise ValueError("failed-write task root unavailable")
     stage = Path(stage_dir)
-    stage_stat = stage.lstat()
-    if (not stat.S_ISDIR(stage_stat.st_mode) or stage_stat.st_uid != os.geteuid()
-            or stage_stat.st_mode & 0o077):
-        raise OSError("stage directory is not a private task-owned directory")
-    raw_path = stage / RAW_TRACE_NAME
-    raw_fd = os.open(raw_path, os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
-    initial = os.fstat(raw_fd)
-    if not stat.S_ISREG(initial.st_mode) or initial.st_uid != os.geteuid() or initial.st_nlink != 1:
-        os.close(raw_fd)
-        raise OSError("raw trace file failed inode checks")
+    raw_fd: int | None = None
+    try:
+        stage_stat = stage.lstat()
+        if (not stat.S_ISDIR(stage_stat.st_mode) or stage_stat.st_uid != os.geteuid()
+                or stage_stat.st_mode & 0o077):
+            raise OSError("stage directory is not a private task-owned directory")
+        raw_path = stage / RAW_TRACE_NAME
+        raw_fd = os.open(raw_path, os.O_RDWR | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        initial = os.fstat(raw_fd)
+        if not stat.S_ISREG(initial.st_mode) or initial.st_uid != os.geteuid() or initial.st_nlink != 1:
+            raise OSError("raw trace file failed inode checks")
+    except BaseException:
+        if raw_fd is not None:
+            os.close(raw_fd)
+        path_scope.close()
+        raise
     command = [STRACE, "--kill-on-exit", "-I", "1", "--seccomp-bpf", "-f", "-y", "-ttt", "-s", "0",
                "-o", str(raw_path), "-e", "trace=write,writev,pwrite64,pwritev,pwritev2,ftruncate,truncate,fallocate",
                "-e", "signal=SIGXFSZ", "-e", "status=failed,unfinished", "--", *argv]
@@ -564,11 +984,15 @@ def supervise(
             overflow = True
         rank_map, rank_state = rank_pid_mapping(stage, token)
         if path_changed:
-            parsed = parse_trace(b"", stage_dir=stage, pid_to_rank=rank_map, truncated=True)
+            parsed = parse_trace(
+                b"", stage_dir=stage, task_root=task_root, pid_to_rank=rank_map,
+                truncated=True, _path_scope=path_scope,
+            )
         else:
             data = os.pread(raw_fd, MAX_RAW_BYTES + 1, 0)
             parsed = parse_trace(data, stage_dir=stage, pid_to_rank=rank_map,
-                                 truncated=overflow)
+                                 task_root=task_root, truncated=overflow,
+                                 _path_scope=path_scope)
         if not tracer_fd_witnessed:
             parsed["status"] = "offender_unconfirmed"
         parsed["trace_identity_unwitnessed"] = not tracer_fd_witnessed
@@ -578,8 +1002,17 @@ def supervise(
         parsed["trace_fd_witnessed"] = tracer_fd_witnessed
         parsed["raw_trace_cleanup_required"] = True
         parsed["strace_returncode"] = returncode
+        if not path_scope.verify():
+            parsed["status"] = "offender_unconfirmed"
+            parsed["trace_parse_ambiguous"] = True
+            for event in parsed.get("events", []):
+                event["path"] = None
+                event["path_state"] = "identity_changed"
+                event["path_scope"] = None
+                event["leaf_state"] = "unverified_or_deleted"
         encode_summary(parsed)
-        _write_summary_marker(stage, parsed)
+        if path_scope.valid:
+            _write_summary_marker(stage, parsed)
         return parsed
     except BaseException:
         if proc is not None:
@@ -587,6 +1020,7 @@ def supervise(
         raise
     finally:
         os.close(raw_fd)
+        path_scope.close()
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -611,7 +1045,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise ValueError("strace binary hash mismatch")
         command = ["mpirun", "-n", "4", "python", "-m",
                    "ion_CSP.vasp_launch_diagnostics", "exec"]
-        summary = supervise(command, stage_dir=".", token=args.token)
+        summary = supervise(command, stage_dir=".", task_root=os.environ.get(TASK_ROOT_ENV),
+                            token=args.token)
     except (OSError, ValueError, subprocess.SubprocessError, InterruptedError):
         # Never print paths, raw trace lines, or exception text to vasp.log.
         print("ion_CSP: failed-write diagnostic unavailable", file=os.sys.stderr)
