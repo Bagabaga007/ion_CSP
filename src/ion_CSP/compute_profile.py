@@ -37,6 +37,7 @@ SECRET_WORD_RE = re.compile(
 URL_CREDENTIAL_RE = re.compile(r"(?i)https?://[^/@\s:]+:[^/@\s]+@")
 REMOTE_ROOT_RE = re.compile(r"^/[A-Za-z0-9_./:+%\-]*$")
 SAFE_SHELL_VALUE_RE = re.compile(r"^(?:[A-Za-z0-9_./:+%=-]|\$PATH(?=[:/]|$))*$")
+FAILED_WRITE_TASK_ROOT_COMPONENT_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 SAFE_RESOURCE_KEYS = {
     "number_node",
     "cpu_per_node",
@@ -68,6 +69,7 @@ SAFE_ENV_NAMES = {
     "PYTHONPATH",
     "ION_CSP_CAPTURE_FAILED_WRITE_TRACE",
     "ION_CSP_STRACE_SHA256",
+    "ION_CSP_FAILED_WRITE_TASK_ROOT",
 }
 SAFE_SLURM_FLAGS = {
     "--account",
@@ -423,13 +425,23 @@ def _clean_resources(raw: dict[str, Any], *, resource_class: str, mode: str,
             ):
                 raise ProfileError("resources.envs contains an unsupported or unsafe value")
             cleaned_envs[key] = value
-        trace_keys = {"ION_CSP_CAPTURE_FAILED_WRITE_TRACE", "ION_CSP_STRACE_SHA256"}
-        if trace_keys & cleaned_envs.keys():
+        trace_pair_keys = {
+            "ION_CSP_CAPTURE_FAILED_WRITE_TRACE",
+            "ION_CSP_STRACE_SHA256",
+        }
+        has_trace_setting = bool(trace_pair_keys & cleaned_envs.keys())
+        has_task_root = "ION_CSP_FAILED_WRITE_TASK_ROOT" in cleaned_envs
+        if has_trace_setting or has_task_root:
+            task_root = cleaned_envs.get("ION_CSP_FAILED_WRITE_TASK_ROOT")
             if (mode != "local" or stage_name != "vasp_processing"
                     or cleaned_envs.get("ION_CSP_CAPTURE_FAILED_WRITE_TRACE") != "1"
                     or not re.fullmatch(r"[0-9a-f]{64}",
-                                        cleaned_envs.get("ION_CSP_STRACE_SHA256", ""))):
-                raise ProfileError("failed-write trace requires a local VASP stage and pinned strace")
+                                        cleaned_envs.get("ION_CSP_STRACE_SHA256", ""))
+                    or (has_task_root and not _safe_failed_write_task_root(task_root or ""))):
+                raise ProfileError(
+                    "failed-write trace requires a local VASP stage and pinned strace; "
+                    "an optional task root must be safe and absolute"
+                )
         output["envs"] = cleaned_envs
 
     flags = _normalize_custom_flags(
@@ -446,6 +458,18 @@ def _contains_credential_material(value: str) -> bool:
         or SECRET_WORD_RE.search(value)
         or URL_CREDENTIAL_RE.search(value)
         or "-----BEGIN " in value
+    )
+
+
+def _safe_failed_write_task_root(value: str) -> bool:
+    """Accept a lexical absolute task root without shell or parent traversal."""
+    if not value.startswith("/") or value.startswith("//") or value.endswith("/"):
+        return False
+    components = value[1:].split("/")
+    return bool(components) and all(
+        component not in {"", ".", ".."}
+        and FAILED_WRITE_TASK_ROOT_COMPONENT_RE.fullmatch(component)
+        for component in components
     )
 
 

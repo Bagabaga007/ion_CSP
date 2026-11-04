@@ -443,14 +443,48 @@ def test_local_cpu_mode_needs_no_nvidia_smi_and_has_no_scheduler_flags(tmp_path:
 
 def test_failed_write_trace_profile_accepts_only_pinned_local_vasp(tmp_path: Path):
     machine = _machine(tmp_path / "machine.yaml", context="LocalContext", batch="Shell")
-    digest = "a" * 64
+    # This is the generated RID 11 VASP resource contract reproduced offline.
+    digest = "28f957c227012de0b18d1bd7fff2d396cb693ea60ed8013be68de071e84b5001"
+    task_root = "/tmp/hemera-csp-11-m_1fjx9a/ion-csp-work"
     resources = _resources(tmp_path / "resources.yaml", gpu=0, extra={
-        "envs": {"ION_CSP_CAPTURE_FAILED_WRITE_TRACE": "1", "ION_CSP_STRACE_SHA256": digest},
+        "envs": {
+            "ION_CSP_CAPTURE_FAILED_WRITE_TRACE": "1",
+            "ION_CSP_STRACE_SHA256": digest,
+            "ION_CSP_FAILED_WRITE_TASK_ROOT": task_root,
+        },
     })
     profile = _profile(tmp_path / "profile.yaml", mode="local", scheduler="none",
                        stages={"vasp_processing": _stage("cpu", machine, resources)})
     plan = load_profile(profile)
     assert plan.stages[0].resources["envs"]["ION_CSP_STRACE_SHA256"] == digest
+    assert plan.stages[0].resources["envs"]["ION_CSP_FAILED_WRITE_TASK_ROOT"] == task_root
+
+
+def test_original_local_vasp_site_profile_accepts_pinned_trace_pair_without_task_root(
+    tmp_path: Path,
+):
+    machine = _machine(tmp_path / "machine.yaml", context="LocalContext", batch="Shell")
+    digest = "28f957c227012de0b18d1bd7fff2d396cb693ea60ed8013be68de071e84b5001"
+    resources = _resources(tmp_path / "resources.yaml", gpu=0, extra={
+        "envs": {
+            "ION_CSP_CAPTURE_FAILED_WRITE_TRACE": "1",
+            "ION_CSP_STRACE_SHA256": digest,
+        },
+    })
+    profile = _profile(
+        tmp_path / "site-profile.yaml",
+        mode="local",
+        scheduler="none",
+        stages={"vasp_processing": _stage("cpu", machine, resources)},
+    )
+
+    plan = load_profile(profile)
+
+    envs = plan.stages[0].resources["envs"]
+    assert envs == {
+        "ION_CSP_CAPTURE_FAILED_WRITE_TRACE": "1",
+        "ION_CSP_STRACE_SHA256": digest,
+    }
 
 
 @pytest.mark.parametrize("stage,mode,trace,hash_value", [
@@ -466,7 +500,10 @@ def test_failed_write_trace_profile_rejects_unsafe_context_or_pin(
     machine = _machine(tmp_path / "machine.yaml",
                        context="LocalContext" if mode == "local" else "SSHContext",
                        batch="Shell" if mode == "local" else "Slurm")
-    envs = {"ION_CSP_CAPTURE_FAILED_WRITE_TRACE": trace}
+    envs = {
+        "ION_CSP_CAPTURE_FAILED_WRITE_TRACE": trace,
+        "ION_CSP_FAILED_WRITE_TASK_ROOT": "/tmp/hemera/task-root",
+    }
     if hash_value is not None:
         envs["ION_CSP_STRACE_SHA256"] = hash_value
     resources = _resources(tmp_path / "resources.yaml", gpu=0, extra={"envs": envs})
@@ -474,6 +511,65 @@ def test_failed_write_trace_profile_rejects_unsafe_context_or_pin(
                        scheduler="none" if mode == "local" else "slurm",
                        stages={stage: _stage("cpu", machine, resources)})
     with pytest.raises(ProfileError):
+        load_profile(profile)
+
+
+@pytest.mark.parametrize(
+    "task_root",
+    [
+        "relative/task-root",
+        "//tmp/hemera/task-root",
+        "/tmp//hemera/task-root",
+        "/tmp/hemera/../task-root",
+        "/tmp/./task-root",
+        "/tmp/hemera/",
+        "/",
+        "/tmp/hemera/task:root",
+    ],
+)
+def test_failed_write_trace_profile_rejects_unsafe_task_root(tmp_path: Path, task_root: str):
+    machine = _machine(tmp_path / "machine.yaml", context="LocalContext", batch="Shell")
+    resources = _resources(tmp_path / "resources.yaml", gpu=0, extra={
+        "envs": {
+            "ION_CSP_CAPTURE_FAILED_WRITE_TRACE": "1",
+            "ION_CSP_STRACE_SHA256": "a" * 64,
+            "ION_CSP_FAILED_WRITE_TASK_ROOT": task_root,
+        },
+    })
+    profile = _profile(
+        tmp_path / "profile.yaml",
+        mode="local",
+        scheduler="none",
+        stages={"vasp_processing": _stage("cpu", machine, resources)},
+    )
+    with pytest.raises(ProfileError):
+        load_profile(profile)
+
+
+@pytest.mark.parametrize(
+    "envs",
+    [
+        {"ION_CSP_FAILED_WRITE_TASK_ROOT": "/tmp/hemera/task-root"},
+        {
+            "ION_CSP_CAPTURE_FAILED_WRITE_TRACE": "1",
+            "ION_CSP_FAILED_WRITE_TASK_ROOT": "/tmp/hemera/task-root",
+        },
+        {
+            "ION_CSP_STRACE_SHA256": "a" * 64,
+            "ION_CSP_FAILED_WRITE_TASK_ROOT": "/tmp/hemera/task-root",
+        },
+    ],
+)
+def test_failed_write_task_root_requires_pinned_trace_pair(tmp_path: Path, envs: dict):
+    machine = _machine(tmp_path / "machine.yaml", context="LocalContext", batch="Shell")
+    resources = _resources(tmp_path / "resources.yaml", gpu=0, extra={"envs": envs})
+    profile = _profile(
+        tmp_path / "profile.yaml",
+        mode="local",
+        scheduler="none",
+        stages={"vasp_processing": _stage("cpu", machine, resources)},
+    )
+    with pytest.raises(ProfileError, match="pinned strace"):
         load_profile(profile)
 
 
