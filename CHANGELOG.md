@@ -2,6 +2,16 @@
 
 ## Latest Changes
 
+### V2.3.12 (2026-12-03)
+
+- Add a fail-closed Apptainer MLP execution mode for remote Slurm workers. Bind runtime receipts to the interpreter, model, container image and external overlay digests, sanitize inherited container variables, and preserve executable helper scripts through production staging.
+- Treat LBFGS step exhaustion as per-structure nonconvergence, persist structured failure records, resume only complete `CONTCAR`/`OUTCAR` pairs, and retain successful structures without reporting unconverged structures as successful.
+- Add guarded Slurm submission recovery for ambiguous scheduler responses so an accepted Job ID is recovered without duplicate submission, while keeping dispatcher retry counts bounded.
+- Replace energy-derived candidate directory names with stable `candidate_<index>` tokens, preserve ranking metadata in CSV output, and support the new and legacy identifiers in validation.
+- Generate hash- and timestamp-addressed VESTA snapshots for exported final POSCAR files, including three crystallographic views and explicit snapshot status records.
+- Align complete/minimal configuration examples, delivery schema, CLI forwarding and usage documentation with container MLP execution, final-stage snapshot generation and recovery behavior.
+- Validation baseline: 878 tests passed in the project environment, including production staging, receipt provenance, nonconvergence, Slurm recovery, candidate naming and VESTA snapshot regressions.
+
 ### V2.3.7 (2026-10-30)
 
 - Add opt-in, LocalContext + Shell-only VASP file-limit metadata capture: each MPI rank records its exact pre-exec soft/hard `RLIMIT_FSIZE`, and each VASP stage records bounded allowlisted output path/size metadata before dispatcher cleanup.

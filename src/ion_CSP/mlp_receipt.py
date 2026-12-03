@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +26,7 @@ from ion_CSP.preflight import (
 
 DEEPMD_BACKENDS = {"deepmd", "dpa4", "dpa4_ion_ft"}
 SUPPORTED_BACKENDS = DEEPMD_BACKENDS | {"mattersim"}
+_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 
 
 def _normal_absolute_path(value: Any) -> str | None:
@@ -109,6 +111,8 @@ def validate_mlp_receipt(
     model_path: str | Path,
     require_gpu: bool = True,
     allow_noncompute_probe: bool = False,
+    expected_container_image_sha256: str | None = None,
+    expected_container_overlay_sha256: str | None = None,
 ) -> tuple[bool, str]:
     """Validate a target-node MLP receipt before dispatcher submission.
 
@@ -141,6 +145,41 @@ def validate_mlp_receipt(
         return False, "MLP receipt is missing facts"
     if facts.get("backend") != backend:
         return False, "MLP receipt backend does not match the configured backend"
+
+    container_mode = (
+        expected_container_image_sha256 is not None
+        or expected_container_overlay_sha256 is not None
+    )
+    if container_mode:
+        if (
+            not isinstance(expected_container_image_sha256, str)
+            or not isinstance(expected_container_overlay_sha256, str)
+        ):
+            return (
+                False,
+                "container receipt validation requires both image and overlay SHA-256 values",
+            )
+        if (
+            _SHA256_RE.fullmatch(expected_container_image_sha256) is None
+            or _SHA256_RE.fullmatch(expected_container_overlay_sha256) is None
+        ):
+            return (
+                False,
+                "configured container image and overlay SHA-256 values must be 64 hexadecimal characters",
+            )
+        container_facts = facts.get("container")
+        if not isinstance(container_facts, dict):
+            return False, "MLP receipt is missing container provenance facts"
+        actual_image_sha256 = container_facts.get("image_sha256")
+        actual_overlay_sha256 = container_facts.get("overlay_sha256")
+        if not isinstance(actual_image_sha256, str) or not isinstance(
+            actual_overlay_sha256, str
+        ):
+            return False, "MLP receipt is missing container image/overlay SHA-256 facts"
+        if actual_image_sha256.lower() != expected_container_image_sha256.lower():
+            return False, "MLP receipt container image SHA-256 does not match configured image"
+        if actual_overlay_sha256.lower() != expected_container_overlay_sha256.lower():
+            return False, "MLP receipt container overlay SHA-256 does not match configured overlay"
 
     checks = _checks_by_id(receipt)
     if checks is None:

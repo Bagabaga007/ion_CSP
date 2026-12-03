@@ -768,6 +768,170 @@ def test_phonopy_processing_with_deletions(crystal_generator: CrystalGenerator, 
 
 
 # ==================== 测试 dpdisp_mlp_tasks ====================
+def _container_resources_envs():
+    return {
+        "ION_CSP_MLP_CONTAINER_RUNTIME": "/opt/apptainer/bin/apptainer",
+        "ION_CSP_MLP_CONTAINER_IMAGE": "/opt/containers/python312.sif",
+        "ION_CSP_MLP_CONTAINER_ROOT": "/opt/containers/root",
+        "ION_CSP_MLP_CONTAINER_PYTHONPATH": "/opt/containers/root/pkgs:/opt/containers/root/ion_csp.whl",
+        "ION_CSP_MLP_CONTAINER_IMAGE_SHA256": "a" * 64,
+        "ION_CSP_MLP_CONTAINER_OVERLAY_SHA256": "b" * 64,
+    }
+
+
+def test_mlp_container_generates_staged_launcher_command(
+    crystal_generator, tmp_path, accepted_mlp_receipt
+):
+    machine = MagicMock()
+    machine.serialize.return_value = {
+        "batch_type": "Slurm",
+        "context_type": "SSHContext",
+    }
+    resources = MagicMock()
+    resources.serialize.return_value = {
+        "cpu_per_node": 8,
+        "gpu_per_node": 1,
+        "envs": _container_resources_envs(),
+    }
+    crystal_generator.primitive_cell_dir.mkdir(exist_ok=True, parents=True)
+    (crystal_generator.primitive_cell_dir / "POSCAR_0").write_text(
+        "dummy POSCAR", encoding="utf-8"
+    )
+    crystal_generator.mlp_opt_file = tmp_path / "mlp_opt.py"
+    crystal_generator.model_file = tmp_path / "model.pt"
+    crystal_generator.mlp_opt_file.write_text("# test", encoding="utf-8")
+    crystal_generator.model_file.write_text("model", encoding="utf-8")
+
+    with (
+        patch(
+            "ion_CSP.gen_opt.machine_resources_prep",
+            return_value=(machine, resources, "data/"),
+        ),
+        patch("ion_CSP.mlp_receipt.validate_mlp_receipt", return_value=(True, "ok")) as validate,
+        patch("dpdispatcher.Task") as task,
+        patch("dpdispatcher.Submission") as submission,
+        patch("shutil.rmtree"),
+    ):
+        crystal_generator.dpdisp_mlp_tasks(
+            machine_path="machine.yaml",
+            resources_path="resources.yaml",
+            preflight_receipt=accepted_mlp_receipt,
+            mlp_container=True,
+        )
+
+    validate.assert_called_once()
+    assert validate.call_args.kwargs["python_executable"] == "/usr/local/bin/python"
+    command = task.call_args.kwargs["command"]
+    assert command.startswith(
+        "bash mlp_container_launcher.sh /usr/local/bin/python mlp_opt.py"
+    )
+    assert "--backend deepmd" in command
+    assert "--model model.pt" in command
+    assert "mlp_container_launcher.sh" in task.call_args.kwargs["forward_files"]
+    assert "mlp_container_overlay_digest.sh" in task.call_args.kwargs["forward_files"]
+    # Exercise the production popN staging path, not just the Task manifest.
+    # shutil.copyfile loses executable bits even when the packaged helpers have
+    # them, leaving the remote container launcher unable to run its digest.
+    staged_task_dir = crystal_generator.primitive_cell_dir / "data/pop0"
+    for source in (
+        crystal_generator.mlp_container_launcher_file,
+        crystal_generator.mlp_container_overlay_digest_file,
+    ):
+        expected_exec_bits = source.stat().st_mode & 0o111
+        assert expected_exec_bits
+        assert (staged_task_dir / source.name).stat().st_mode & 0o111 == expected_exec_bits
+    assert validate.call_args.kwargs["expected_container_image_sha256"] == "a" * 64
+    assert validate.call_args.kwargs["expected_container_overlay_sha256"] == "b" * 64
+    submission.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "machine_info, resources_info, expected",
+    [
+        (
+            {"batch_type": "Shell", "context_type": "SSHContext"},
+            {"gpu_per_node": 1, "envs": _container_resources_envs()},
+            "batch_type='Slurm'",
+        ),
+        (
+            {"batch_type": "Slurm", "context_type": "SSHContext"},
+            {"gpu_per_node": 0, "envs": _container_resources_envs()},
+            "gpu_per_node",
+        ),
+        (
+            {"batch_type": "Slurm", "context_type": "SSHContext"},
+            {
+                "gpu_per_node": 1,
+                "envs": {
+                    **_container_resources_envs(),
+                    "ION_CSP_MLP_CONTAINER_IMAGE_SHA256": "bad",
+                },
+            },
+            "64 hexadecimal",
+        ),
+        (
+            {"batch_type": "Slurm", "context_type": "SSHContext"},
+            {
+                "gpu_per_node": 1,
+                "envs": {
+                    **_container_resources_envs(),
+                    "ION_CSP_MLP_CONTAINER_OVERLAY_SHA256": "bad",
+                },
+            },
+            "64 hexadecimal",
+        ),
+        (
+            {"batch_type": "Slurm", "context_type": "SSHContext"},
+            {
+                "gpu_per_node": 1,
+                "envs": {
+                    **_container_resources_envs(),
+                    "ION_CSP_MLP_CONTAINER_RUNTIME": "/opt/apptainer/bin/evil;touch",
+                },
+            },
+            "safe absolute",
+        ),
+        (
+            {"batch_type": "Slurm", "context_type": "SSHContext"},
+            {
+                "gpu_per_node": 1,
+                "envs": {
+                    **_container_resources_envs(),
+                    "ION_CSP_MLP_CONTAINER_PYTHONPATH": "/outside/pkgs",
+                },
+            },
+            "under.*CONTAINER_ROOT",
+        ),
+    ],
+)
+def test_mlp_container_rejects_invalid_contract_before_task_creation(
+    crystal_generator, machine_info, resources_info, expected
+):
+    machine = MagicMock()
+    machine.serialize.return_value = machine_info
+    resources = MagicMock()
+    resources.serialize.return_value = {
+        "cpu_per_node": 8,
+        **resources_info,
+    }
+    with (
+        patch(
+            "ion_CSP.gen_opt.machine_resources_prep",
+            return_value=(machine, resources, "data/"),
+        ),
+        patch("dpdispatcher.Task") as task,
+        patch("dpdispatcher.Submission") as submission,
+    ):
+        with pytest.raises(ValueError, match=expected):
+            crystal_generator.dpdisp_mlp_tasks(
+                machine_path="machine.yaml",
+                resources_path="resources.yaml",
+                mlp_container=True,
+            )
+    task.assert_not_called()
+    submission.assert_not_called()
+
+
 @pytest.mark.parametrize(
     "receipt, validation, expected",
     [
@@ -841,12 +1005,33 @@ def test_unallocated_probe_opt_in_is_rejected_for_remote_scheduler(crystal_gener
         patch("ion_CSP.gen_opt.machine_resources_prep", return_value=(machine, resources, "")),
         patch("dpdispatcher.Submission") as submission,
     ):
-        with pytest.raises(ValueError, match="local workstation"):
+        with pytest.raises(ValueError, match="direct Shell compute host"):
             crystal_generator.dpdisp_mlp_tasks(
                 machine_path="machine.json",
                 resources_path="resources.json",
                 allow_unallocated_mlp_probe=True,
             )
+    submission.assert_not_called()
+
+
+def test_unallocated_probe_opt_in_allows_direct_remote_shell(crystal_generator):
+    machine = MagicMock()
+    machine.serialize.return_value = {"batch_type": "Shell", "context_type": "SSHContext"}
+    resources = MagicMock()
+    resources.serialize.return_value = {"cpu_per_node": 6, "gpu_per_node": 1}
+    with (
+        patch("ion_CSP.gen_opt.machine_resources_prep", return_value=(machine, resources, "pop0/")),
+        patch("ion_CSP.mlp_receipt.validate_mlp_receipt", return_value=(False, "probe rejected")) as validate,
+        patch("dpdispatcher.Submission") as submission,
+    ):
+        with pytest.raises(ValueError, match="probe rejected"):
+            crystal_generator.dpdisp_mlp_tasks(
+                machine_path="machine.yaml",
+                resources_path="resources.yaml",
+                preflight_receipt="/tmp/probe.json",
+                allow_unallocated_mlp_probe=True,
+            )
+    assert validate.call_args.kwargs["allow_noncompute_probe"] is True
     submission.assert_not_called()
 
 
@@ -946,6 +1131,14 @@ def test_dpdisp_mlp_tasks_local_and_remote(
         (crystal_generator.primitive_cell_dir / f"POSCAR_{i}").write_text(
             "dummy POSCAR", encoding="utf-8"
         )
+
+    # A prior attempt already produced one complete pair; forward it so the
+    # resumed worker does not optimize that structure again.
+    recovered_dir = crystal_generator.base_dir / "2_mlp_optimized"
+    recovered_dir.mkdir(exist_ok=True)
+    (recovered_dir / "CONTCAR_0").write_text("prior contcar", encoding="utf-8")
+    (recovered_dir / "OUTCAR_0").write_text("prior outcar", encoding="utf-8")
+    (recovered_dir / "mlp_worker_failures_pop0.jsonl").write_text("", encoding="utf-8")
 
     # 3. 创建 mlp_opt.py、model.pt 和 PID 文件
     crystal_generator.mlp_opt_file = tmp_path / "mlp_opt.py"
@@ -1075,6 +1268,17 @@ def test_dpdisp_mlp_tasks_local_and_remote(
     assert mock_sub.call_args.kwargs["machine"].retry_count == 0
     mock_task.assert_called()
     mock_run.assert_called_once()
+
+    # Missing outputs are intentional for documented nonconvergence.  Only
+    # existing remote files are requested, while prior pairs are forwarded.
+    for call in mock_task.call_args_list:
+        kwargs = call.kwargs
+        assert kwargs["backward_files"] == [
+            "log", "err", "mlp_worker_failures.jsonl", "CONTCAR_*", "OUTCAR_*"
+        ]
+        if "POSCAR_0" in kwargs["forward_files"]:
+            assert {"CONTCAR_0", "OUTCAR_0", "mlp_worker_failures.jsonl"} <= set(kwargs["forward_files"])
+    assert (optimized_dir / "mlp_worker_failures_pop0.jsonl").exists()
 
     # 16. 验证 ssh_context 被调用
     if context_type == "SSHContext":
@@ -1609,6 +1813,19 @@ def test_recover_optimized_outputs_some_missing(crystal_generator, caplog):
     # 缺失文件不再逐条 ERROR
     missing_errors = [r for r in caplog.records if r.levelname == "ERROR"]
     assert len(missing_errors) == 0
+
+
+def test_recover_optimized_outputs_does_not_publish_unpaired_file(crystal_generator, caplog):
+    dpdisp_base = _prepare_recover_env(crystal_generator, 1, [], [7])
+    task_dir = dpdisp_base / "pop0"
+    (task_dir / "CONTCAR_7").write_text("partial", encoding="utf-8")
+
+    crystal_generator._recover_optimized_outputs(dpdisp_base, "", 1)
+
+    optimized_dir = crystal_generator.base_dir / "2_mlp_optimized"
+    assert not (optimized_dir / "CONTCAR_7").exists()
+    assert not (optimized_dir / "OUTCAR_7").exists()
+    assert "1 POSCAR files have no CONTCAR/OUTCAR output" in caplog.text
 
 
 def test_recover_optimized_outputs_many_missing_truncated(crystal_generator, caplog):

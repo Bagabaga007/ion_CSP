@@ -172,6 +172,18 @@ def test_mlp_optimization_task(mock_generator, mock_work_dir, mock_config):
     )
 
 
+@patch("ion_CSP.run.main_CSP.CrystalGenerator")
+def test_mlp_optimization_task_forwards_container_flag(
+    mock_generator, mock_work_dir, mock_config
+):
+    mock_config["gen_opt"]["mlp_container"] = True
+    generator_instance = mock_generator.return_value
+
+    mlp_optimization_task(mock_work_dir, mock_config)
+
+    assert generator_instance.dpdisp_mlp_tasks.call_args.kwargs["mlp_container"] is True
+
+
 @patch("ion_CSP.run.main_CSP.ReadMlpDensity")
 def test_read_mlp_density_task(mock_read_mlp, mock_work_dir, mock_config):
     """测试读取机器学习势密度任务"""

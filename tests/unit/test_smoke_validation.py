@@ -16,7 +16,7 @@ from ion_CSP.smoke_validation import (
 
 FORMULA = "CH5NO2"
 SITE_COUNT = 9
-SCREENED_CANDIDATE_ID = "1.420_0"
+SCREENED_CANDIDATE_ID = "-173.92_0"
 
 
 def _write_gjf(
@@ -279,6 +279,35 @@ def test_valid_completed_smoke_passes_without_writes(completed_smoke: Path):
     assert _check(report, "final_poscar")["details"]["formula"] == FORMULA
     assert not (completed_smoke / "Final.cif").exists()
     assert not (completed_smoke / "smoke-evidence.json").exists()
+
+
+@pytest.mark.parametrize("candidate_id", ["candidate_0", "1.420_0"])
+def test_candidate_screening_id_is_accepted(
+    completed_smoke: Path, candidate_id: str
+):
+    vasp_input = completed_smoke / "3_for_vasp_opt"
+    (vasp_input / f"CONTCAR_{SCREENED_CANDIDATE_ID}").rename(
+        vasp_input / f"CONTCAR_{candidate_id}"
+    )
+    (vasp_input / f"OUTCAR_{SCREENED_CANDIDATE_ID}").rename(
+        vasp_input / f"OUTCAR_{candidate_id}"
+    )
+    optimized = completed_smoke / "4_vasp_optimized"
+    (optimized / SCREENED_CANDIDATE_ID).rename(optimized / candidate_id)
+    summary_path = completed_smoke / "final_relaxation_summary.json"
+    summary_path.write_text(
+        summary_path.read_text(encoding="utf-8").replace(
+            SCREENED_CANDIDATE_ID, candidate_id
+        ),
+        encoding="utf-8",
+    )
+
+    report = validate_local_csp_smoke(completed_smoke)
+
+    assert report["status"] == "PASS"
+    assert _check(report, "final_relaxation_summary")["details"]["candidate_id"] == (
+        candidate_id
+    )
 
 
 def test_missing_workflow_stage_is_not_run_not_process_exit(completed_smoke: Path):

@@ -177,6 +177,9 @@ def test_read_property_and_sort_density_success(
     # 验证生成的文件
     contcar_files = list(reader.max_density_dir.glob("CONTCAR_*"))
     assert len(contcar_files) == 5
+    assert {path.name for path in contcar_files} == {
+        f"CONTCAR_candidate_{number}" for number in range(1, 6)
+    }
 
     # 验证CSV文件
     csv_file = reader.max_density_dir / "mlp_density_energy.csv"
@@ -202,6 +205,65 @@ def test_read_property_and_sort_energy_success(
 
     assert reader.min_energy_dir.exists()
     assert len(list(reader.min_energy_dir.glob("CONTCAR_*"))) == 3
+
+
+@patch("ion_CSP.read_mlp_density.identify_molecules")
+@patch("ion_CSP.read_mlp_density.read_vasp")
+def test_energy_sort_uses_safe_candidate_names_and_preserves_number_strings(
+    mock_read_vasp, mock_identify, sample_contcar_files
+):
+    """Negative energies do not become part of screened filenames."""
+    work_dir, mlp_dir = sample_contcar_files
+
+    # Keep a leading zero in one source index to verify it survives screening.
+    (mlp_dir / "CONTCAR_7").rename(mlp_dir / "CONTCAR_007")
+    (mlp_dir / "OUTCAR_7").rename(mlp_dir / "OUTCAR_007")
+    energies = {
+        "1": -173.92,
+        "2": -12.50,
+        "3": -200.00,
+        "007": -250.00,
+    }
+    for number, energy in energies.items():
+        (mlp_dir / f"OUTCAR_{number}").write_text(
+            f"TOTEN = {energy:.2f} eV\n", encoding="utf-8"
+        )
+
+    mock_atoms = MagicMock()
+    mock_atoms.get_volume.return_value = 10.0
+    mock_atoms.get_masses.return_value = [1.0, 1.0, 1.0]
+    mock_read_vasp.return_value = mock_atoms
+    mock_identify.return_value = ({}, True, {})
+
+    reader = ReadMlpDensity(work_dir)
+    reader.read_property_and_sort(
+        n_screen=3, sort_by="energy", molecules_screen=False
+    )
+
+    assert {
+        path.name for path in reader.min_energy_dir.glob("CONTCAR_*")
+    } == {
+        "CONTCAR_candidate_007",
+        "CONTCAR_candidate_3",
+        "CONTCAR_candidate_1",
+    }
+    assert {
+        path.name for path in reader.min_energy_dir.glob("OUTCAR_*")
+    } == {
+        "OUTCAR_candidate_007",
+        "OUTCAR_candidate_3",
+        "OUTCAR_candidate_1",
+    }
+
+    with (reader.min_energy_dir / "mlp_density_energy.csv").open(
+        newline="", encoding="utf-8"
+    ) as csv_file:
+        rows = list(csv.DictReader(csv_file))
+    assert [(row["Number"], row["MLP_E"]) for row in rows] == [
+        ("007", "-250.00"),
+        ("3", "-200.00"),
+        ("1", "-173.92"),
+    ]
 
 
 @patch("ion_CSP.read_mlp_density.identify_molecules")
@@ -594,8 +656,8 @@ def test_phonopy_processing_backup_existing_files(
     reader = ReadMlpDensity(work_dir)
     reader.read_property_and_sort(n_screen=1, sort_by="density")
 
-    # 手动创建 CONTCAR_1 与 PPOSCAR 文件（phonopy 的输入与输出）
-    contcar_path = reader.sort_value_dir / "CONTCAR_1"
+    # 手动创建 candidate_1 与 PPOSCAR 文件（phonopy 的输入与输出）
+    contcar_path = reader.sort_value_dir / "CONTCAR_candidate_1"
     contcar_path.write_text("CONTCAR content for atom 1")
     pposcar_path = reader.sort_value_dir / "PPOSCAR"
     pposcar_path.write_text("PPOSCAR content")
@@ -616,7 +678,7 @@ def test_phonopy_processing_backup_existing_files(
     assert not test_file.exists(), "Original file should be moved (not copied)"
 
     # 验证：新文件被生成（来自 PPOSCAR）
-    assert (reader.primitive_cell_dir / "CONTCAR_1").exists(), (
+    assert (reader.primitive_cell_dir / "CONTCAR_candidate_1").exists(), (
         "New CONTCAR was not generated from PPOSCAR!"
     )
 
@@ -650,7 +712,7 @@ def test_phonopy_processing_no_pposcar_generated(
     reader.phonopy_processing_max_density()
 
     # 验证警告被记录
-    assert "PPOSCAR not generated for CONTCAR_0.498_1" in caplog.text
+    assert "PPOSCAR not generated for CONTCAR_candidate_1" in caplog.text
 
 
 @patch("subprocess.run")
@@ -689,9 +751,9 @@ def test_phonopy_processing_expected_failure(
     # 验证日志中包含错误信息
     with open(log_file, "r", encoding="utf-8") as f:
         log_content = f.read()
-        assert "Processing file: CONTCAR_0.498_1" in log_content
+        assert "Processing file: CONTCAR_candidate_1" in log_content
         assert (
-            "Phonopy processing failed for file: CONTCAR_0.498_2 with return code: 1. Check phonopy.log for details."
+            "Phonopy processing failed for file: CONTCAR_candidate_2 with return code: 1. Check phonopy.log for details."
             in log_content
         )
 
@@ -726,7 +788,7 @@ def test_phonopy_processing_unexpected_exception(
     with open(log_file, "r", encoding="utf-8") as f:
         log_content = f.read()
         assert (
-            "Processing file: CONTCAR_0.498_1 with unexpected error: Permission denied"
+            "Processing file: CONTCAR_candidate_1 with unexpected error: Permission denied"
             in log_content
         )
 
@@ -781,12 +843,12 @@ def test_phonopy_processing_missing_outcar_and_csv(
 
     reader.phonopy_dir = reader.max_density_dir
     # 删除 OUTCAR 和 CSV
-    (reader.phonopy_dir / "OUTCAR_0.498_1").unlink(missing_ok=True)
+    (reader.phonopy_dir / "OUTCAR_candidate_1").unlink(missing_ok=True)
     (reader.phonopy_dir / "mlp_density_energy.csv").unlink(missing_ok=True)
 
     reader.phonopy_processing_max_density()
 
-    assert "OUTCAR_0.498_1 not found for CONTCAR_0.498_1" in caplog.text
+    assert "OUTCAR_candidate_1 not found for CONTCAR_candidate_1" in caplog.text
     assert "mlp_density_energy.csv not found" in caplog.text
 
 
@@ -814,8 +876,8 @@ def test_phonopy_processing_for_vasp_opt_dir_not_exists(
     if for_vasp_opt_dir.exists():
         shutil.rmtree(for_vasp_opt_dir)
 
-    # 手动创建 CONTCAR_1 与 PPOSCAR 文件（phonopy 的输入与输出）
-    contcar_path = reader.sort_value_dir / "CONTCAR_0.498_1"
+    # 手动创建 candidate_1 与 PPOSCAR 文件（phonopy 的输入与输出）
+    contcar_path = reader.sort_value_dir / "CONTCAR_candidate_1"
     contcar_path.write_text("CONTCAR content for atom 1")
     pposcar_path = reader.sort_value_dir / "PPOSCAR"
     pposcar_path.write_text("PPOSCAR content")
@@ -824,7 +886,7 @@ def test_phonopy_processing_for_vasp_opt_dir_not_exists(
 
     # 验证它被创建了
     assert for_vasp_opt_dir.exists()
-    assert (for_vasp_opt_dir / "CONTCAR_0.498_1").exists()
+    assert (for_vasp_opt_dir / "CONTCAR_candidate_1").exists()
 
 
 @patch("subprocess.run")
@@ -852,7 +914,7 @@ def test_phonopy_processing_for_vasp_opt_dir_exists(
     temp_file.write_text("to be deleted")
 
     # 创建 CONTCAR 与 PPOSCAR
-    (reader.sort_value_dir / "CONTCAR_0.498_1").write_text("CONTCAR content")
+    (reader.sort_value_dir / "CONTCAR_candidate_1").write_text("CONTCAR content")
     (reader.sort_value_dir / "PPOSCAR").write_text("PPOSCAR content")
 
     # 执行
@@ -865,7 +927,7 @@ def test_phonopy_processing_for_vasp_opt_dir_exists(
 
     # 验证：新目录被创建
     assert for_vasp_opt_dir.exists()
-    assert (for_vasp_opt_dir / "CONTCAR_0.498_1").exists()
+    assert (for_vasp_opt_dir / "CONTCAR_candidate_1").exists()
 
 
 if __name__ == "__main__":

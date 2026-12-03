@@ -19,6 +19,7 @@ from ase.data import vdw_radii, atomic_numbers
 from datetime import datetime
 from typing import Optional, Tuple
 from ion_CSP.log_and_time import dpdisp_logging, machine_resources_prep
+from ion_CSP.slurm_submit_guard import install_guarded_slurm_submit
 from dpdispatcher import Task, Submission
 from ase.io.vasp import read_vasp, read_vasp_out
 from ion_CSP.identify_molecules import identify_molecules, molecules_information
@@ -267,6 +268,7 @@ class VaspProcessing:
         # The stage shell already has an explicit attempt cap. Prevent
         # dpdispatcher from silently resubmitting the same costly VASP job.
         machine.retry_count = 0
+        install_guarded_slurm_submit(machine)
         submission = Submission(
             work_base=str(self.for_vasp_opt_dir),
             machine=machine,
@@ -415,6 +417,7 @@ class VaspProcessing:
             task_list.append(task)
 
         machine.retry_count = 0
+        install_guarded_slurm_submit(machine)
         submission = Submission(
             work_base=str(self.vasp_optimized_dir),
             machine=machine,

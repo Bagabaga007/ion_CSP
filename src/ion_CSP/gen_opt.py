@@ -29,6 +29,107 @@ _GPU_WAIT_TIMEOUT = 300
 _GPU_POLL_INTERVAL = 10
 
 
+_MLP_CONTAINER_ENV_NAMES = (
+    "ION_CSP_MLP_CONTAINER_RUNTIME",
+    "ION_CSP_MLP_CONTAINER_IMAGE",
+    "ION_CSP_MLP_CONTAINER_ROOT",
+    "ION_CSP_MLP_CONTAINER_PYTHONPATH",
+    "ION_CSP_MLP_CONTAINER_IMAGE_SHA256",
+    "ION_CSP_MLP_CONTAINER_OVERLAY_SHA256",
+)
+_MLP_CONTAINER_IMAGE_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_MLP_CONTAINER_SAFE_PATH_RE = re.compile(r"^[A-Za-z0-9_./@%+=,-]+$")
+_MLP_CONTAINER_PYTHON = "/usr/local/bin/python"
+
+
+def _validate_mlp_container_configuration(
+    machine_info: dict,
+    resources_info: dict,
+) -> dict[str, str]:
+    """Validate the remote Apptainer contract before creating any Task.
+
+    The values are intentionally read from the dpdispatcher resources ``envs``
+    mapping.  They are evaluated on the compute host by the staged launcher,
+    so the controller validates their shape and safety here but does not try to
+    resolve remote paths locally.
+    """
+
+    context_type = machine_info.get("context_type")
+    batch_type = machine_info.get("batch_type")
+    if context_type != "SSHContext" or not (
+        isinstance(batch_type, str) and batch_type.lower() == "slurm"
+    ):
+        raise ValueError(
+            "MLP container mode requires machine context_type='SSHContext' "
+            "and batch_type='Slurm'"
+        )
+
+    gpu_per_node = resources_info.get("gpu_per_node")
+    if type(gpu_per_node) is not int or gpu_per_node != 1:
+        raise ValueError(
+            "MLP container mode requires resources.gpu_per_node == 1"
+        )
+
+    envs = resources_info.get("envs")
+    if not isinstance(envs, dict):
+        raise ValueError(
+            "MLP container mode requires resources.envs with the Apptainer contract"
+        )
+
+    values: dict[str, str] = {}
+    for name in _MLP_CONTAINER_ENV_NAMES:
+        value = envs.get(name)
+        if (
+            not isinstance(value, str)
+            or not value
+            or value != value.strip()
+        ):
+            raise ValueError(
+                f"MLP container resources.envs.{name} must be a non-empty string "
+                "without surrounding whitespace"
+            )
+        values[name] = value
+
+    path_names = _MLP_CONTAINER_ENV_NAMES[:4]
+    for name in path_names:
+        raw_value = values[name]
+        path_values = raw_value.split(os.pathsep) if name.endswith("PYTHONPATH") else [raw_value]
+        if any(
+            not Path(path).is_absolute()
+            or _MLP_CONTAINER_SAFE_PATH_RE.fullmatch(path) is None
+            or Path(path) == Path("/")
+            or any(part in {".", ".."} for part in Path(path).parts)
+            for path in path_values
+        ):
+            raise ValueError(
+                f"MLP container resources.envs.{name} must contain safe absolute path(s)"
+            )
+        if name.endswith("PYTHONPATH"):
+            container_root = Path(values["ION_CSP_MLP_CONTAINER_ROOT"])
+            if any(
+                not (
+                    Path(path) == container_root
+                    or Path(path).is_relative_to(container_root)
+                )
+                for path in path_values
+            ):
+                raise ValueError(
+                    "MLP container PYTHONPATH entries must be under "
+                    "ION_CSP_MLP_CONTAINER_ROOT"
+                )
+    for name in (
+        "ION_CSP_MLP_CONTAINER_IMAGE_SHA256",
+        "ION_CSP_MLP_CONTAINER_OVERLAY_SHA256",
+    ):
+        digest = values[name]
+        if _MLP_CONTAINER_IMAGE_SHA256_RE.fullmatch(digest) is None:
+            raise ValueError(
+                f"MLP container resources.envs.{name} must be exactly "
+                "64 hexadecimal characters"
+            )
+    return values
+
+
 class CrystalGenerator:
 
     def __init__(self, work_dir: Path, ion_numbers: List[int], species: List[str]):
@@ -43,6 +144,12 @@ class CrystalGenerator:
         self.base_dir = work_dir.resolve()
         package_dir = Path(__file__).resolve().parent
         self.mlp_opt_file = package_dir / "mlp_opt.py"
+        self.mlp_container_launcher_file = (
+            package_dir / "param" / "mlp_container_launcher.sh"
+        )
+        self.mlp_container_overlay_digest_file = (
+            package_dir / "param" / "mlp_container_overlay_digest.sh"
+        )
         self.model_file = package_dir / "model" / "model.pt"
         # 记录离子晶体的组成信息
         self.ion_numbers = ion_numbers
@@ -291,6 +398,7 @@ class CrystalGenerator:
         workers: int = 0,
         preflight_receipt: str | None = None,
         allow_unallocated_mlp_probe: bool = False,
+        mlp_container: bool = False,
     ):
         """
         Based on the dpdispatcher module, prepare and submit files for optimization on remote server or local machine.
@@ -310,15 +418,32 @@ class CrystalGenerator:
         )
         machine_info = machine.serialize()
         resources_info = resources.serialize()
+        if type(mlp_container) is not bool:
+            raise ValueError("mlp_container must be a boolean")
+        container_resources = None
+        effective_python_executable = python_executable
+        if mlp_container:
+            container_resources = _validate_mlp_container_configuration(
+                machine_info, resources_info
+            )
+            if python_executable in (None, "", "python"):
+                effective_python_executable = _MLP_CONTAINER_PYTHON
+            elif not isinstance(python_executable, str) or not Path(
+                python_executable
+            ).is_absolute():
+                raise ValueError(
+                    "container mode requires mlp_python to be omitted/default "
+                    "'python' or an explicit absolute path"
+                )
         if type(allow_unallocated_mlp_probe) is not bool:
             raise ValueError("allow_unallocated_mlp_probe must be a boolean")
         if allow_unallocated_mlp_probe and not (
-            machine_info["context_type"] == "LocalContext"
+            machine_info["context_type"] in {"LocalContext", "SSHContext"}
             and machine_info["batch_type"] == "Shell"
         ):
             raise ValueError(
                 "unallocated MLP probe receipts are allowed only for an explicitly "
-                "configured local workstation"
+                "configured direct Shell compute host"
             )
         if type(workers) is not int or workers < 0:
             raise ValueError("MLP workers must be a non-negative integer")
@@ -354,6 +479,9 @@ class CrystalGenerator:
             raise ValueError(f"Unsupported MLP backend: {backend}")
         model_argument = model
         self.required_files = [self.mlp_opt_file]
+        if mlp_container:
+            self.required_files.append(self.mlp_container_launcher_file)
+            self.required_files.append(self.mlp_container_overlay_digest_file)
         if backend == "deepmd":
             self.required_files.append(self.model_file)
             model_argument = "model.pt"
@@ -374,13 +502,27 @@ class CrystalGenerator:
             from ion_CSP.mlp_receipt import validate_mlp_receipt
 
             staged_model = self.model_file if backend == "deepmd" else model_path
+            receipt_validation_kwargs = {
+                "path": preflight_receipt,
+                "backend": backend,
+                "python_executable": effective_python_executable,
+                "model_path": staged_model,
+                "require_gpu": bool(gpu_per_node),
+                "allow_noncompute_probe": allow_unallocated_mlp_probe,
+            }
+            if mlp_container:
+                receipt_validation_kwargs.update(
+                    {
+                        "expected_container_image_sha256": container_resources[
+                            "ION_CSP_MLP_CONTAINER_IMAGE_SHA256"
+                        ],
+                        "expected_container_overlay_sha256": container_resources[
+                            "ION_CSP_MLP_CONTAINER_OVERLAY_SHA256"
+                        ],
+                    }
+                )
             receipt_ok, receipt_reason = validate_mlp_receipt(
-                preflight_receipt,
-                backend=backend,
-                python_executable=python_executable,
-                model_path=staged_model,
-                require_gpu=bool(gpu_per_node),
-                allow_noncompute_probe=allow_unallocated_mlp_probe,
+                **receipt_validation_kwargs,
             )
             if not receipt_ok:
                 raise ValueError(f"MLP submission preflight failed: {receipt_reason}")
@@ -420,22 +562,38 @@ class CrystalGenerator:
         for pop in range(nodes):
             remote_task_dir = f"{parent}pop{pop}"
             forward_files = [file.name for file in self.required_files]
-            backward_files = ["log", "err", "mlp_worker_failures.jsonl"]
+            # A non-converged structure has no normal output.  Wildcards return
+            # only the paired files that actually exist on the worker.
+            backward_files = [
+                "log", "err", "mlp_worker_failures.jsonl", "CONTCAR_*", "OUTCAR_*"
+            ]
+            recovered_dir = self.base_dir / "2_mlp_optimized"
 
             # 将mlp_opt.py和model.pt复制一份到task_dir下
             task_dir = dpdisp_base / f"{parent}pop{pop}"
             task_dir.mkdir(exist_ok=True, parents=True)
+            container_helper_names = (
+                {
+                    self.mlp_container_launcher_file.name,
+                    self.mlp_container_overlay_digest_file.name,
+                }
+                if mlp_container
+                else set()
+            )
             for file in forward_files:
                 src_path = dpdisp_base / file
                 dst_path = task_dir / file
-                shutil.copyfile(str(src_path), str(dst_path))
+                if file in container_helper_names:
+                    # copyfile drops mode bits.  The production popN copy must
+                    # preserve executable helpers before dpdispatcher uploads.
+                    shutil.copy2(str(src_path), str(dst_path))
+                else:
+                    shutil.copyfile(str(src_path), str(dst_path))
             for job_i in node_jobs[pop]:
                 # 将分配好的POSCAR文件添加到对应的上传文件中
                 poscar_name = f"POSCAR_{job_i}"
                 forward_files.append(poscar_name)
                 # 每个POSCAR文件在优化后都取回对应的CONTCAR和OUTCAR输出文件
-                backward_files.append(f"CONTCAR_{job_i}")
-                backward_files.append(f"OUTCAR_{job_i}")
                 shutil.copyfile(
                     str(dpdisp_base / poscar_name), str(task_dir / poscar_name)
                 )
@@ -443,15 +601,38 @@ class CrystalGenerator:
                     str(dpdisp_base / f"POSCAR_{job_i}"),
                     str(task_dir / f"ori_{poscar_name}"),
                 )
+                # A recovered pair is forwarded to a new submission so the
+                # worker skips it.  Never forward a lone partial output.
+                pair = (f"CONTCAR_{job_i}", f"OUTCAR_{job_i}")
+                if all((recovered_dir / name).is_file() for name in pair):
+                    for name in pair:
+                        shutil.copyfile(str(recovered_dir / name), str(task_dir / name))
+                        forward_files.append(name)
 
-            command_parts = [
-                python_executable,
-                "mlp_opt.py",
-                "--backend",
-                backend,
-                "--model",
-                model_argument,
-            ]
+            previous_failures = recovered_dir / f"mlp_worker_failures_pop{pop}.jsonl"
+            if previous_failures.is_file():
+                shutil.copyfile(
+                    str(previous_failures), str(task_dir / "mlp_worker_failures.jsonl")
+                )
+                forward_files.append("mlp_worker_failures.jsonl")
+
+            if mlp_container:
+                command_parts = [
+                    "bash",
+                    self.mlp_container_launcher_file.name,
+                    effective_python_executable,
+                    "mlp_opt.py",
+                ]
+            else:
+                command_parts = [effective_python_executable, "mlp_opt.py"]
+            command_parts.extend(
+                [
+                    "--backend",
+                    backend,
+                    "--model",
+                    model_argument,
+                ]
+            )
             if device:
                 command_parts.extend(["--device", device])
             command_parts.extend(["--workers", str(effective_workers)])
@@ -578,19 +759,22 @@ class CrystalGenerator:
                 task_dir, prefix_name="POSCAR_"
             )
             for index, _ in task_file_index_pairs:
-                try:
-                    shutil.copyfile(
-                        str(task_dir / f"CONTCAR_{index}"),
-                        str(optimized_dir / f"CONTCAR_{index}"),
-                    )
-                    shutil.copyfile(
-                        str(task_dir / f"OUTCAR_{index}"),
-                        str(optimized_dir / f"OUTCAR_{index}"),
-                    )
-                    recovered += 1
-                except FileNotFoundError:
+                contcar = task_dir / f"CONTCAR_{index}"
+                outcar = task_dir / f"OUTCAR_{index}"
+                if not (contcar.is_file() and outcar.is_file()):
                     missing.append(index)
                     continue
+                shutil.copyfile(str(contcar), str(optimized_dir / contcar.name))
+                shutil.copyfile(str(outcar), str(optimized_dir / outcar.name))
+                recovered += 1
+            # Preserve per-structure failures before removing the dispatcher
+            # task directory; these explain intentional missing output pairs.
+            failure_log = task_dir / "mlp_worker_failures.jsonl"
+            if failure_log.is_file():
+                shutil.copyfile(
+                    str(failure_log),
+                    str(optimized_dir / f"mlp_worker_failures_pop{pop}.jsonl"),
+                )
             # 在成功完成机器学习势优化后，删除 pop 文件夹以节省空间
             shutil.rmtree(task_dir)
         # 汇总回收结果，缺失文件只记一条摘要并给出排查提示

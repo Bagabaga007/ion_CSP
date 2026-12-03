@@ -116,13 +116,20 @@ def _write_receipt(
     return receipt_path, model
 
 
-def _validate(receipt_path: Path, model: Path, *, interpreter: str | None = None):
+def _validate(
+    receipt_path: Path,
+    model: Path,
+    *,
+    interpreter: str | None = None,
+    **kwargs,
+):
     return validate_mlp_receipt(
         receipt_path,
         backend="deepmd",
         python_executable=interpreter or sys.executable,
         model_path=model,
         require_gpu=True,
+        **kwargs,
     )
 
 
@@ -294,3 +301,52 @@ def test_validate_mlp_receipt_requires_absolute_inputs(tmp_path):
     # is rejected before any model or runtime operation is attempted.
     assert not valid
     assert "absolute" in reason
+
+
+def test_validate_container_receipt_binds_image_and_overlay_provenance(tmp_path):
+    receipt, model = _write_receipt(tmp_path)
+    payload = json.loads(receipt.read_text(encoding="utf-8"))
+    payload["facts"]["container"] = {
+        "image_sha256": "a" * 64,
+        "overlay_sha256": "b" * 64,
+    }
+    receipt.write_text(json.dumps(payload), encoding="utf-8")
+
+    valid, reason = _validate(
+        receipt,
+        model,
+        expected_container_image_sha256="a" * 64,
+        expected_container_overlay_sha256="b" * 64,
+    )
+
+    assert valid, reason
+
+
+@pytest.mark.parametrize(
+    "expected_image, expected_overlay, expected",
+    [
+        ("c" * 64, "b" * 64, "image SHA-256"),
+        ("a" * 64, "c" * 64, "overlay SHA-256"),
+        ("a" * 64, None, "both image and overlay"),
+    ],
+)
+def test_validate_container_receipt_rejects_missing_or_mismatched_provenance(
+    tmp_path, expected_image, expected_overlay, expected
+):
+    receipt, model = _write_receipt(tmp_path)
+    payload = json.loads(receipt.read_text(encoding="utf-8"))
+    payload["facts"]["container"] = {
+        "image_sha256": "a" * 64,
+        "overlay_sha256": "b" * 64,
+    }
+    receipt.write_text(json.dumps(payload), encoding="utf-8")
+
+    valid, reason = _validate(
+        receipt,
+        model,
+        expected_container_image_sha256=expected_image,
+        expected_container_overlay_sha256=expected_overlay,
+    )
+
+    assert not valid
+    assert expected in reason

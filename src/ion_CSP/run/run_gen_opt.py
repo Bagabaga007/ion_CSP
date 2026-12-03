@@ -10,6 +10,7 @@ DEFAULT_CONFIG = {
         "nodes": 1,  # 机器学习势优化占用 GPU 节点数
         "mlp_backend": "deepmd",
         "mlp_python": "python",
+        "mlp_container": False,
         "mlp_model": "model.pt",
         "mlp_device": None,
         "mlp_workers": 1,
@@ -60,6 +61,7 @@ def main(work_dir, config):
                     "mlp_workers": "workers",
                     "mlp_preflight_receipt": "preflight_receipt",
                     "mlp_allow_unallocated_probe": "allow_unallocated_mlp_probe",
+                    "mlp_container": "mlp_container",
                 }
                 for config_key, argument_name in optional_keys.items():
                     if config_key in config["gen_opt"]:

@@ -122,6 +122,7 @@ def test_run_gen_opt_main_with_mocks(test_work_dir):
                 model="DPA4-Nano-OMat24-v20260805",
                 device="cuda",
                 workers=1,
+                mlp_container=False,
             )
 
 

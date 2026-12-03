@@ -213,6 +213,50 @@ def test_dpdisp_vasp_optimization_skips_empty_node(
     assert not (vasp_processor.for_vasp_opt_dir / "pop1").exists()
 
 
+@pytest.mark.parametrize("candidate_id", ["candidate_75", "-173.92_75"])
+@patch("dpdispatcher.Submission.run_submission")
+@patch("dpdispatcher.Submission.__init__", return_value=None)
+@patch("dpdispatcher.Task.__init__", return_value=None)
+def test_dpdisp_vasp_optimization_preserves_candidate_token(
+    mock_task,
+    mock_sub,
+    mock_run,
+    vasp_processor: VaspProcessing,
+    tmp_path: Path,
+    candidate_id: str,
+):
+    """Optimization staging keeps both safe and legacy candidate IDs intact."""
+    (vasp_processor.for_vasp_opt_dir / f"CONTCAR_{candidate_id}").write_text(
+        "dummy", encoding="utf-8"
+    )
+    (vasp_processor.for_vasp_opt_dir / f"OUTCAR_{candidate_id}").write_text(
+        "TOTEN = -10.123456\n", encoding="utf-8"
+    )
+    machine_path = tmp_path / "machine.yaml"
+    resources_path = tmp_path / "resources.yaml"
+    machine_path.write_text(
+        "context_type: LocalContext\nlocal_root: ./\n"
+        "remote_root: /your/remote/workplace\nbatch_type: Shell\n",
+        encoding="utf-8",
+    )
+    resources_path.write_text(
+        "number_node: 1\ncpu_per_node: 8\ngpu_per_node: 0\ngroup_size: 1\n",
+        encoding="utf-8",
+    )
+
+    vasp_processor.dpdisp_vasp_optimization_tasks(
+        machine_path=str(machine_path), resources_path=str(resources_path), nodes=1
+    )
+
+    task = mock_task.call_args.kwargs
+    assert f"CONTCAR_{candidate_id}" in task["forward_files"]
+    assert candidate_id in task["backward_files"]
+    assert (vasp_processor.vasp_optimized_dir / f"CONTCAR_{candidate_id}").exists()
+    assert (vasp_processor.vasp_optimized_dir / f"OUTCAR_{candidate_id}").exists()
+    mock_sub.assert_called_once()
+    mock_run.assert_called_once()
+
+
 @patch("dpdispatcher.Submission.run_submission")
 @patch("dpdispatcher.Submission.__init__", return_value=None)
 @patch("dpdispatcher.Task.__init__", return_value=None)
@@ -313,6 +357,46 @@ group_size: 1
         backward_files = call.kwargs["backward_files"]
         assert not any("/" in name or "*" in name for name in backward_files)
         assert any(name.startswith("2.876_") for name in backward_files)
+
+
+@pytest.mark.parametrize("candidate_id", ["candidate_75", "-173.92_75"])
+@patch("dpdispatcher.Submission.run_submission")
+@patch("dpdispatcher.Submission.__init__", return_value=None)
+@patch("dpdispatcher.Task.__init__", return_value=None)
+def test_dpdisp_vasp_relaxation_preserves_candidate_token(
+    mock_task,
+    mock_sub,
+    mock_run,
+    vasp_processor: VaspProcessing,
+    tmp_path: Path,
+    candidate_id: str,
+):
+    """Final-relaxation staging keeps the full candidate directory name."""
+    fine_contcar = vasp_processor.vasp_optimized_dir / candidate_id / "fine" / "CONTCAR"
+    fine_contcar.parent.mkdir(parents=True)
+    fine_contcar.write_text("dummy", encoding="utf-8")
+    machine_path = tmp_path / "machine.yaml"
+    resources_path = tmp_path / "resources.yaml"
+    machine_path.write_text(
+        "context_type: LocalContext\nlocal_root: ./\n"
+        "remote_root: /your/remote/workplace\nbatch_type: Shell\n",
+        encoding="utf-8",
+    )
+    resources_path.write_text(
+        "number_node: 1\ncpu_per_node: 8\ngpu_per_node: 0\ngroup_size: 1\n",
+        encoding="utf-8",
+    )
+
+    vasp_processor.dpdisp_vasp_relaxation_tasks(
+        machine_path=str(machine_path), resources_path=str(resources_path), nodes=1
+    )
+
+    task = mock_task.call_args.kwargs
+    assert f"{candidate_id}/fine/CONTCAR" in task["forward_files"]
+    assert candidate_id in task["backward_files"]
+    assert not any("*" in name for name in task["backward_files"])
+    mock_sub.assert_called_once()
+    mock_run.assert_called_once()
 
 
 def test_local_dispatcher_can_download_nested_vasp_tree_without_parent_dirs(tmp_path: Path):

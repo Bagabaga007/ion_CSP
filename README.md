@@ -1,10 +1,10 @@
-# 基于分子/离子构型的晶体结构设计软件 V2.3.7
+# 基于分子/离子构型的晶体结构设计软件 V2.3.12
 
-[![Version](https://img.shields.io/badge/version-2.3.7-blue.svg)](https://github.com/Bagabaga007/ion_CSP)
+[![Version](https://img.shields.io/badge/version-2.3.12-blue.svg)](https://github.com/Bagabaga007/ion_CSP)
 [![Python](https://img.shields.io/badge/python-3.11+-green.svg)](https://www.python.org/)
 [![License](https://img.shields.io/badge/license-MIT-orange.svg)](LICENSE)
 
-> 测试徽章和下方统计是 V2.3.0 的历史基线；V2.3.7 的修复和验证记录见 [CHANGELOG.md](CHANGELOG.md)。
+> 测试徽章和下方统计是 V2.3.0 的历史基线；V2.3.12 的修复和验证记录见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 项目概述
 
@@ -195,7 +195,7 @@ pytest tests/system/      # 系统测试
 
 ## 📚 文档
 
-- [完整使用指南](docs/usage.md) - 与 V2.3.7 源码一致的 EE/CSP 配置和运行说明
+- [完整使用指南](docs/usage.md) - 与 V2.3.12 源码一致的 EE/CSP 配置和运行说明
 - [三端生产交付指南](docs/delivery.md) - core/MLP/external 预检、锁文件、wrapper 与发布 manifest
 - [客户计算资源配置](docs/compute_profiles.md) - 远程 Slurm 与本地工作站 CPU/GPU 的离线配置
 - [本地工作站就绪检查](docs/local_workstation.md) - 有界 CSP 小试预算、MLP 回执、VASP/MPI 与 GPU UUID 门禁
@@ -209,6 +209,14 @@ pytest tests/system/      # 系统测试
 - [EE使用示例](docs/example_usage_EE.py) - EE模块使用示例
 
 ## 🔄 版本历史
+
+### V2.3.12 (2026-12-03)
+
+- 增加远程 Slurm Apptainer MLP 模式，将运行回执绑定到解释器、模型、镜像和外置依赖摘要，并修复生产分发阶段的脚本权限传递。
+- 将 LBFGS 步数耗尽记录为单结构未收敛，保留结构化失败记录和已完成结果，支持完整 `CONTCAR`/`OUTCAR` 对的断点续跑。
+- 增加 Slurm 模糊提交响应的 Job ID 恢复，避免重复提交；候选目录改用稳定索引命名并保留排序元数据。
+- 为 Final 导出的 POSCAR 自动生成带哈希和时间戳的 VESTA 三视角快照及状态记录。
+- 项目环境完整测试通过 878 项。
 
 ### V2.3.7 (2026-10-30)
 
@@ -456,7 +464,7 @@ pytest tests/system/      # System tests
 
 ## Documentation
 
-- [Complete Usage Guide](docs/usage.md) - EE/CSP configuration and execution matching V2.3.7
+- [Complete Usage Guide](docs/usage.md) - EE/CSP configuration and execution matching V2.3.12
 - [Docker Guide](DOCKER.md) - CPU/GPU containers and external-program requirements
 - [DPA4 Backend](DPA4_BACKEND.md) / [MatterSim Backend](MATTERSIM_BACKEND.md) - universal-element MLP configuration
 - [Test Report](docs/TEST_REPORT.md) - V2.3.0 historical test snapshot

@@ -169,10 +169,14 @@ def test_csp_delivery_contract_declares_mlp_receipt_gate():
     generation = schema["$defs"]["csp"]["properties"]["gen_opt"]
     assert "mlp_preflight_receipt" in generation["properties"]
     assert "mlp_allow_unallocated_probe" in generation["properties"]
-    assert any(
-        "mlp_preflight_receipt" in clause.get("then", {}).get("required", [])
+    assert generation["properties"]["mlp_container"]["type"] == "boolean"
+    assert "overlay provenance" in generation["properties"]["mlp_container"]["description"]
+    receipt_gate = next(
+        clause
         for clause in generation["allOf"]
+        if "mlp_preflight_receipt" in clause.get("then", {}).get("required", [])
     )
+    assert receipt_gate["then"]["allOf"][0]["else"] == {"required": ["mlp_python"]}
 
 
 def test_console_scripts_publish_wrapper_preflight_and_manifest():

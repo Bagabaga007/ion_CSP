@@ -168,6 +168,77 @@ def test_mlp_check_binds_pair_and_cuda_receipt(monkeypatch, tmp_path):
     assert report.facts["probe"]["status"] == "not_requested"
 
 
+def test_mlp_check_records_container_image_and_overlay_provenance(
+    monkeypatch, tmp_path
+):
+    versions = {
+        "ase": "3.23.0",
+        "deepmd-kit": "3.2.0",
+        "torch": "2.11.0",
+        "triton": "3.6.0",
+    }
+    monkeypatch.setattr(preflight.sys, "version_info", (3, 12, 1))
+    monkeypatch.setattr(preflight, "_distribution_version", versions.get)
+    monkeypatch.setattr(preflight.importlib.util, "find_spec", lambda _name: object())
+    monkeypatch.setitem(
+        preflight.sys.modules,
+        "torch",
+        SimpleNamespace(
+            cuda=SimpleNamespace(is_available=lambda: False),
+            version=SimpleNamespace(cuda=None),
+        ),
+    )
+    root = tmp_path / "overlay"
+    package_dir = root / "pkgs"
+    package_dir.mkdir(parents=True)
+    (package_dir / "module.py").write_text("VALUE = 1\n", encoding="utf-8")
+    image = tmp_path / "python312.sif"
+    image.write_bytes(b"image")
+    pythonpath = str(package_dir)
+    model = tmp_path / "model.pt"
+    model.write_bytes(b"model")
+
+    report = preflight.check_mlp(
+        model=model,
+        require_gpu=False,
+        container_image=image,
+        container_root=root,
+        container_pythonpath=pythonpath,
+    )
+
+    assert report.facts["container"]["image_sha256"]
+    assert report.facts["container"]["overlay_sha256"]
+    assert {
+        "mlp.container.image",
+        "mlp.container.overlay",
+    } <= {item.check_id for item in report.checks}
+
+
+def test_mlp_check_rejects_symlinked_container_overlay_entry(tmp_path):
+    root = tmp_path / "overlay"
+    root.mkdir()
+    outside = tmp_path / "outside.py"
+    outside.write_text("outside\n", encoding="utf-8")
+    linked = root / "linked.py"
+    linked.symlink_to(outside)
+    image = tmp_path / "python312.sif"
+    image.write_bytes(b"image")
+
+    report = preflight.check_mlp(
+        backend="mattersim",
+        require_gpu=False,
+        container_image=image,
+        container_root=root,
+        container_pythonpath=str(linked),
+    )
+
+    assert not report.ok
+    assert any(
+        item.check_id == "mlp.container.overlay" and item.status == "fail"
+        for item in report.checks
+    )
+
+
 def test_mlp_cuda_metadata_is_json_safe_for_unexpected_runtime_values(monkeypatch):
     torch = SimpleNamespace(
         cuda=SimpleNamespace(is_available=lambda: MagicMock()),

@@ -65,6 +65,10 @@ def _is_supported_torch_version(version):
     return isinstance(version, str) and _SUPPORTED_TORCH_VERSION.fullmatch(version) is not None
 
 
+class NonConvergedStructureError(RuntimeError):
+    """One structure exhausted LBFGS steps without a usable optimized output."""
+
+
 class MLPWorkerError(RuntimeError):
     """A worker failure represented only by serializable primitive values."""
 
@@ -179,10 +183,12 @@ def _write_failure_record(record, *, output_dir=None):
             failure_file.write(json.dumps(payload, ensure_ascii=False, sort_keys=True) + "\n")
             failure_file.flush()
             os.fsync(failure_file.fileno())
+        return True
     except OSError as error:
         # Preserve the scientific failure as the exception propagated to the
         # caller, but make inability to write the diagnostic visible.
         print(f"Unable to persist MLP worker failure report {destination}: {error}")
+        return False
 
 
 def _run_opt_worker(task):
@@ -404,23 +410,55 @@ def write_OUTCAR(element, ele, masses, volume, lat, pos, ene, force, stress, pst
         f.write('enthalpy TOTEN    = %20.6f %20.6f\n' % (enthalpy, enthalpy/na))
         
 
-def get_indexes():
-    """
-    Get the indexes of POSCAR files in the current directory.
-    This function scans the current directory for files starting with 'POSCAR_' and extracts their numeric indexes.
+_NONCONVERGENCE_MESSAGE = re.compile(
+    r"^POSCAR_(\d+): LBFGS optimization did not converge within "
+    r"\d+ steps \(target fmax=[0-9.]+\)\.$"
+)
 
-    :returns
-        A sorted list of indexes extracted from the POSCAR files.
-    """
-    POSCAR_files = [f for f in os.listdir(base_dir) if f.startswith('POSCAR_')]
+
+def _known_nonconverged_indexes():
+    """Skip only documented per-structure LBFGS failures from earlier attempts."""
+    path = os.path.join(base_dir, _FAILURE_LOG_NAME)
+    known = set()
+    if not os.path.isfile(path):
+        return known
+    with open(path, encoding="utf-8") as handle:
+        for line in handle:
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(record, dict):
+                continue
+            match = _NONCONVERGENCE_MESSAGE.fullmatch(str(record.get("message", "")))
+            index = record.get("index")
+            if (
+                match and type(index) is int and int(match.group(1)) == index
+                and record.get("error_type") in {"RuntimeError", "NonConvergedStructureError"}
+            ):
+                known.add(index)
+    return known
+
+
+def get_indexes():
+    """Return POSCAR indexes missing a complete pair, excluding known nonconvergence."""
+    known_nonconverged = _known_nonconverged_indexes()
     indexes = []
-    for filename in POSCAR_files:
-        index_part = filename[len('POSCAR_'):]
-        if index_part.isdigit() and not os.path.exists(os.path.join(base_dir, f'CONTCAR_{index_part}')):
-            index = int(index_part)
-            indexes.append(index)       
-    indexes.sort(key=lambda indexes: indexes)
-    return indexes
+    for filename in os.listdir(base_dir):
+        if not filename.startswith("POSCAR_"):
+            continue
+        suffix = filename[len("POSCAR_"):]
+        if not suffix.isdigit():
+            continue
+        index = int(suffix)
+        contcar = os.path.exists(os.path.join(base_dir, f"CONTCAR_{suffix}"))
+        outcar = os.path.exists(os.path.join(base_dir, f"OUTCAR_{suffix}"))
+        if contcar and outcar:
+            continue
+        if index in known_nonconverged and not (contcar or outcar):
+            continue
+        indexes.append(index)
+    return sorted(indexes)
 
 
 def run_opt(
@@ -460,7 +498,12 @@ def run_opt(
     ucf = UnitCellFilter(atoms, scalar_pressure=aim_stress)
     # 选择LBFGS优化器进行结构优化
     opt = LBFGS(ucf)
-    opt.run(fmax=fmax,steps=Opt_Step)
+    converged = opt.run(fmax=fmax, steps=Opt_Step)
+    if not converged:
+        raise NonConvergedStructureError(
+            f"POSCAR_{index}: LBFGS optimization did not converge within "
+            f"{Opt_Step} steps (target fmax={fmax})."
+        )
     # 在 opt.run 期间，atoms 会被持续优化和更新
     atoms_lat = atoms.cell 
     atoms_pos = atoms.positions
@@ -542,6 +585,7 @@ def main(argv=None):
         return
 
     failure_recorded = False
+    skipped_nonconverged = 0
     had_pool = False
     pool_cleanup_message = None
     try:
@@ -568,13 +612,25 @@ def main(argv=None):
                 )
                 for index in indexes:
                     current_index = index
-                    run_opt(
-                        index,
-                        backend=options.backend,
-                        model_path=options.model,
-                        device=options.device,
-                        calculator=calculator,
-                    )
+                    try:
+                        run_opt(
+                            index,
+                            backend=options.backend,
+                            model_path=options.model,
+                            device=options.device,
+                            calculator=calculator,
+                        )
+                    except NonConvergedStructureError as error:
+                        record = _failure_record(
+                            index, error, backend=options.backend,
+                            model=options.model, device=options.device,
+                        )
+                        if not _write_failure_record(record):
+                            raise RuntimeError(
+                                f"POSCAR_{index}: could not persist nonconvergence record"
+                            ) from error
+                        skipped_nonconverged += 1
+                        continue
             except Exception as error:
                 record = _failure_record(
                     current_index,
@@ -607,9 +663,14 @@ def main(argv=None):
             if not isinstance(first_result, dict) or not first_result.get("ok"):
                 if not isinstance(first_result, dict):
                     raise RuntimeError("MLP worker returned a malformed probe result")
-                _write_failure_record(first_result)
-                failure_recorded = True
-                raise MLPWorkerError.from_record(first_result)
+                recorded = _write_failure_record(first_result)
+                if first_result.get("error_type") == "NonConvergedStructureError":
+                    if not recorded:
+                        raise RuntimeError("Could not persist nonconvergence record")
+                    skipped_nonconverged += 1
+                else:
+                    failure_recorded = True
+                    raise MLPWorkerError.from_record(first_result)
 
             tasks = [
                 (
@@ -626,13 +687,21 @@ def main(argv=None):
                 if not isinstance(result, dict):
                     raise RuntimeError("MLP worker returned a malformed result")
                 if not result.get("ok"):
-                    _write_failure_record(result)
+                    recorded = _write_failure_record(result)
+                    if result.get("error_type") == "NonConvergedStructureError":
+                        if not recorded:
+                            raise RuntimeError("Could not persist nonconvergence record")
+                        skipped_nonconverged += 1
+                        continue
                     failure_recorded = True
                     raise MLPWorkerError.from_record(result)
 
             _shutdown_pool(terminate=False)
             pool_cleanup_message = "Process pool cleaned up successfully."
-        print("All optimizations completed successfully.")
+        if skipped_nonconverged:
+            print(f"Optimization pass completed; skipped {skipped_nonconverged} non-converged structure(s).")
+        else:
+            print("All optimizations completed successfully.")
     except KeyboardInterrupt:
         # 捕获KeyboardInterrupt，优雅地关闭进程池
         print("\nReceived KeyboardInterrupt, shutting down gracefully...")

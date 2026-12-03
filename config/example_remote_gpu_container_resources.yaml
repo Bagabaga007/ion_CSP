@@ -1,0 +1,25 @@
+# No credentials or host identity are stored in this example.  Copy it to an
+# operator-owned resources file and replace CONTAINER_ROOT with the remote
+# Apptainer overlay directory used by the Slurm compute nodes.
+number_node: 1
+cpu_per_node: 6
+gpu_per_node: 1
+group_size: 1
+queue_name: "gpu_4090"
+custom_flags:
+  - "#SBATCH --time=04:00:00"
+  - "#SBATCH --no-requeue"
+  - "#SBATCH --job-name=ion-csp-mlp-container"
+
+envs:
+  # The runtime may be centrally installed on the customer cluster.
+  ION_CSP_MLP_CONTAINER_RUNTIME: "/data/apps_4090/apptainer/apptainer/bin/apptainer"
+  ION_CSP_MLP_CONTAINER_ROOT: "/data/home/username/ion-csp-mlp-root"
+  ION_CSP_MLP_CONTAINER_IMAGE: "/data/home/username/ion-csp-mlp-root/python312.sif"
+  # External packages, the MPI repair, and the matching ion_CSP wheel are all
+  # visible inside the image. Recompute the overlay digest after replacing it.
+  ION_CSP_MLP_CONTAINER_PYTHONPATH: "/data/home/username/ion-csp-mlp-root/repair_mpich:/data/home/username/ion-csp-mlp-root/pkgs:/data/home/username/ion-csp-mlp-root/wheel/ion_csp-2.3.12-py3-none-any.whl"
+  ION_CSP_MLP_CONTAINER_IMAGE_SHA256: "5c61e4fca2c832a601c7e6c29c2e7dfd9cf25cf0fa40be296984e5f19caddea8"
+  # Replace this zero placeholder with the digest emitted by
+  # mlp_container_overlay_digest.sh on the target compute node.
+  ION_CSP_MLP_CONTAINER_OVERLAY_SHA256: "0000000000000000000000000000000000000000000000000000000000000000"

@@ -1,6 +1,6 @@
 # ion_CSP 使用指南
 
-本文档对应当前 2.3.7 源码。ion_CSP 是一套计算工作流编排软件，而不是单一的
+本文档对应当前 2.3.12 源码。ion_CSP 是一套计算工作流编排软件，而不是单一的
 晶体预测模型。它包含两条可以串联的工作流：
 
 ~~~text
@@ -280,6 +280,7 @@ gen_opt:
   # deepmd、dpa4、dpa4_ion_ft 或 mattersim
   mlp_backend: deepmd
   mlp_python: /absolute/path/to/mlp-python
+  mlp_container: false
   mlp_model: model.pt
   mlp_device:
   mlp_workers: 1
@@ -314,6 +315,7 @@ vasp_processing:
 | space_groups_limit | 从空间群 1 搜索到该编号，范围 1–230 |
 | mlp_backend | deepmd、dpa4、dpa4_ion_ft 或 mattersim |
 | mlp_python | MLP 计算节点上用于运行 mlp_opt.py 的 Python |
+| mlp_container | 默认 false；true 时要求 Slurm + SSHContext 和恰好一个 GPU，并通过 Apptainer 容器启动 MLP |
 | mlp_model | DPA4/MatterSim 模型名或文件；deepmd 使用内置 model.pt |
 | mlp_device | 例如 cuda；留空时由后端选择 |
 | mlp_workers | 默认 1；GPU MLP 使用 1，CPU 并行须显式配置并校验资源 |
@@ -326,6 +328,41 @@ vasp_processing:
 | nodes | 工作流拆分出的 pop0/pop1/... 并行任务组数量 |
 
 nodes 是工作流层面的任务分组数，不等同于 resources 文件中的 number_node。
+
+### Slurm Apptainer MLP 模式
+
+将 `gen_opt.mlp_container` 设为 `true` 可在远程 Slurm 计算节点的 Apptainer
+镜像中运行 MLP。此模式只接受 `context_type: SSHContext`、`batch_type: Slurm`
+以及 `resources.gpu_per_node == 1`；普通主机、Shell 直连和 CPU 资源会在创建
+dpdispatcher Task 之前拒绝。`mlp_python` 可以省略（或保留代码默认值
+`python`），此时 receipt 和任务命令都使用容器内的 `/usr/local/bin/python`；如果
+显式填写，则必须是容器内的绝对路径。DeepMD/DPA4 的
+`mlp_preflight_receipt` 仍然必须由同一镜像、同一解释器和同一模型生成，receipt
+校验不会因为容器模式而放宽。
+
+容器运行时设置在 GPU resources 文件的 `envs` 中，而不是主工作流配置中。必须
+提供以下六个无凭据变量：
+
+| 变量 | 要求 |
+|---|---|
+| `ION_CSP_MLP_CONTAINER_RUNTIME` | 计算节点上的绝对 Apptainer 可执行文件路径 |
+| `ION_CSP_MLP_CONTAINER_IMAGE` | 计算节点上的绝对 `.sif` 镜像路径 |
+| `ION_CSP_MLP_CONTAINER_ROOT` | 计算节点上的绝对 overlay/依赖根目录 |
+| `ION_CSP_MLP_CONTAINER_PYTHONPATH` | 一个或多个以 `:` 分隔的绝对依赖路径 |
+| `ION_CSP_MLP_CONTAINER_IMAGE_SHA256` | 镜像的 64 位十六进制 SHA-256 |
+| `ION_CSP_MLP_CONTAINER_OVERLAY_SHA256` | 按 PYTHONPATH 顺序对 overlay 文件路径和内容计算的 64 位十六进制 SHA-256 |
+
+任务会把固定的 `mlp_container_launcher.sh` 与 `mlp_opt.py` 一起暂存。启动器在
+计算节点重新核对 runtime、镜像、依赖路径、镜像摘要和 overlay 摘要，然后使用
+`apptainer exec --nv --cleanenv --no-home`，绑定依赖根目录和当前任务目录。它只
+显式传入 `CUDA_VISIBLE_DEVICES`、`SLURM_JOB_ID`、`PYTHONPATH` 以及位于任务目录
+下的 HOME、XDG、Torch、TorchInductor 和 Triton 缓存，避免污染共享 home 或跨任务
+复用可写缓存。两个 Slurm/GPU 变量缺失或为空时启动器会 fail closed；PYTHONPATH
+中的每个路径必须实际存在并位于 `ION_CSP_MLP_CONTAINER_ROOT` 下，因为适配器只绑定
+这个根目录和任务目录。镜像与 overlay 摘要也会写入 preflight receipt，并在提交
+前与 receipt 中的 provenance 逐项比对。
+完整的无凭据 resources 示例见
+[`config/example_remote_gpu_container_resources.yaml`](../config/example_remote_gpu_container_resources.yaml)。
 
 ### 本地 machine/resources
 

@@ -188,7 +188,7 @@ class ReadMlpDensity:
             density = item["density"]
             energy = item["energy"]
 
-            # 根据排序属性决定文件名中的值
+            # Format the selected property for diagnostics; it is not a path ID.
             if sort_by == "density":
                 sort_value = f"{density:.3f}"
             else:
@@ -203,9 +203,11 @@ class ReadMlpDensity:
             src_OUTCAR_filename = f"OUTCAR_{number}"
             src_CONTCAR_path = self.folder_dir / src_CONTCAR_filename
             src_OUTCAR_path = self.folder_dir / src_OUTCAR_filename
-            # 生成新文件名及其路径
-            new_CONTCAR_filename = f"CONTCAR_{sort_value}_{number}"
-            new_OUTCAR_filename = f"OUTCAR_{sort_value}_{number}"
+            # Keep the original structure ID in the filename. The ranking
+            # value belongs in the CSV, not in a path that may start with '-'.
+            candidate_id = f"candidate_{number}"
+            new_CONTCAR_filename = f"CONTCAR_{candidate_id}"
+            new_OUTCAR_filename = f"OUTCAR_{candidate_id}"
             new_CONTCAR_path = self.sort_value_dir / new_CONTCAR_filename
             new_OUTCAR_path = self.sort_value_dir / new_OUTCAR_filename
             # 复制并重命名文件(CONTCAR已经过read_vasp读取解析，无需额外检查)
@@ -213,7 +215,10 @@ class ReadMlpDensity:
             if src_OUTCAR_path.exists():
                 shutil.copy(str(src_OUTCAR_path), str(new_OUTCAR_path))
             logging.info(
-                f"New CONTCAR and OUTCAR of {sort_value}_{number} are renamed and saved"
+                "New CONTCAR and OUTCAR of %s are saved (selected %s=%s)",
+                candidate_id,
+                sort_by,
+                sort_value,
             )
 
         csv_path = self.sort_value_dir / "mlp_density_energy.csv"

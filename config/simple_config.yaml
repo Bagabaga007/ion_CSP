@@ -1,11 +1,5 @@
 convert_SMILES:
   csv_file: 'ions.csv'         # 离子数据集csv文件名
-  database_dir: ''             # 中央预优化离子库路径；留空表示禁用复用/自动链接
-  migrate_database_copies: True  # 将与中央库完全相同的旧副本迁移为相对软链接
-  validate_topology: True         # 组合前验证 Gaussian 优化后邻接图与原始 SMILES 一致
-  preserve_smiles_topology: True  # Gaussian 输入中冻结原始 SMILES 的每条键长
-  structure_snapshots: True       # 保存初始/优化后结构的带键多视角 PNG 与拓扑 JSON
-  snapshot_dpi: 160               # 快照分辨率；不得低于 72
   machine: '/your/cpu/machine/config/path'       # 进行Gaussian优化计算的机器参数
   resources: '/your/cpu/resources/config/path'   # 进行Gaussian优化计算的资源参数
   nodes: 2                                       # 占用CPU节点数
@@ -14,12 +8,15 @@ empirical_estimate:
   folders: ['charge_-1', 'charge_2']  # 工作目录下存放各离子的文件夹名
   ratios: [2, 1]               # 要用于经验公式预测密度的离子配比
   sort_by: 'nitrogen'          # 可选 density、nitrogen 或 NC_ratio
-  make_combo_dir: True         # 为排序靠前的组合创建 combo_n 目录
   num_combos: 20               # 要生成的 combo_n 目录数量
   ion_numbers: [4, 2]          # 在对应的文件夹中生成config.yaml中的gen_opt所需的参数
-  update: True                 # 每次运行 EE 时更新组合目录
 
 gen_opt:
+  # 这些是本示例的实际选择；其他安全默认值由代码补齐。
+  num_per_group: 10
+  space_groups_limit: 15
+  mlp_preflight_receipt: '/absolute/path/to/mlp-receipt.json'
+  mlp_container: True                              # 自动使用容器内 /usr/local/bin/python
   machine: '/your/gpu/machine/config/path'       # 进行机器学习势优化计算的机器参数，建议GPU
   resources: '/your/gpu/resources/config/path'   # 进行机器学习势优化计算的资源参数
   nodes: 1                                       # 占用GPU节点数
@@ -31,4 +28,3 @@ vasp_processing:
   machine: '/your/cpu/machine/config/path'       # 进行VASP分步优化计算的机器参数
   resources: '/your/cpu/resources/config/path'   # 进行VASP分步优化计算的资源参数
   nodes: 2                                       # 占用CPU节点数
-  molecules_prior: True                          # 优先保留离子结构未改变的晶体

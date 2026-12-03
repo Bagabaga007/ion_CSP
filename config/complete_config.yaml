@@ -31,6 +31,9 @@ gen_opt:
   space_groups_limit: 15                         # 空间群搜索的限制
   mlp_backend: 'deepmd'                          # 可选 deepmd、dpa4、dpa4_ion_ft 或 mattersim
   mlp_python: '/absolute/path/to/mlp-python'     # 与计算节点验收 receipt 中的解释器路径一致
+  mlp_container: False                            # 通用主机模式；容器部署请设 True，并使用下方说明
+  # 容器模式下将 mlp_python 改为 /usr/local/bin/python（或省略），并采用
+  # config/example_remote_gpu_container_resources.yaml 中的 resources envs。
   mlp_model: 'model.pt'                          # 本地模型文件或官方预训练模型名
   mlp_device:                                    # 例如 cuda；留空由后端自动选择
   mlp_workers: 1                                 # GPU MLP 默认单进程；CPU 并行须显式配置并校验资源
@@ -51,3 +54,5 @@ vasp_processing:
   resources: '/your/cpu/resources/config/path'   # 进行VASP分步优化计算的资源参数
   nodes: 2                                       # 占用CPU节点数
   molecules_prior: True                          # 是否检查离子晶体结构中所有离子的结构
+  vesta_snapshots: True                           # 保存 Final 根 POSCAR 的 VESTA 轴向快照
+  vesta_executable:                              # 可选；也可使用 ION_CSP_VESTA_BIN

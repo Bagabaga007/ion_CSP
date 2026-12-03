@@ -40,6 +40,8 @@ NVIDIA_SMI_TIMEOUT_SECONDS = 5
 MAX_NVIDIA_SMI_OUTPUT_BYTES = 32 * 1024
 MAX_NVIDIA_SMI_GPUS = 64
 MLP_RUNTIME_PROBE_CHECK_ID = "mlp.runtime_probe"
+CONTAINER_DIGEST_TIMEOUT_SECONDS = 600
+CONTAINER_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
 COMPUTE_ALLOCATION_ENV_VARS = (
     "SLURM_JOB_ID",
     "SLURM_STEP_ID",
@@ -264,6 +266,56 @@ def _model_sha256(path: Path) -> tuple[str | None, int | None, str | None]:
         return digest.hexdigest(), size, None
     except OSError as error:
         return None, None, str(error)
+
+
+def _container_image_sha256(path: Path) -> tuple[str | None, int | None, str | None]:
+    """Hash a container image without following an image symlink implicitly."""
+
+    try:
+        if path.is_symlink():
+            return None, None, "container image must not be a symlink"
+        if not path.is_file():
+            return None, None, "container image is missing"
+        size = path.stat().st_size
+        if size < 1:
+            return None, size, "container image is empty"
+        digest = hashlib.sha256()
+        with path.open("rb") as image_file:
+            while chunk := image_file.read(MODEL_HASH_CHUNK_BYTES):
+                digest.update(chunk)
+        return digest.hexdigest(), size, None
+    except OSError as error:
+        return None, None, str(error)
+
+
+def _container_overlay_sha256(
+    root: Path, pythonpath: str
+) -> tuple[str | None, str | None]:
+    """Run the packaged deterministic overlay digest helper."""
+
+    helper = Path(__file__).resolve().parent / "param" / "mlp_container_overlay_digest.sh"
+    if not helper.is_file() or not os.access(helper, os.X_OK):
+        return None, "packaged container overlay digest helper is unavailable"
+    if not isinstance(pythonpath, str) or not pythonpath:
+        return None, "container PYTHONPATH is missing"
+    try:
+        completed = subprocess.run(
+            [str(helper), str(root), pythonpath],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=CONTAINER_DIGEST_TIMEOUT_SECONDS,
+            env={"PATH": "/usr/bin:/bin", "HOME": "/"},
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return None, f"container overlay digest helper failed: {error}"
+    if completed.returncode != 0:
+        detail = (completed.stderr or completed.stdout or "helper returned non-zero").strip()
+        return None, f"container overlay digest helper failed: {detail}"
+    digest = completed.stdout.strip()
+    if CONTAINER_SHA256_RE.fullmatch(digest) is None:
+        return None, "container overlay digest helper returned a malformed SHA-256"
+    return digest.lower(), None
 
 
 def _check_model(report: Report, model: Path) -> dict[str, Any]:
@@ -917,6 +969,9 @@ def check_mlp(
     require_compute_node: bool = True,
     required_dirs: Iterable[Path] = (),
     writable_dirs: Iterable[Path] = (),
+    container_image: Path | None = None,
+    container_root: Path | None = None,
+    container_pythonpath: str | None = None,
 ) -> Report:
     """Check the Python/MLP endpoint on the compute worker itself.
 
@@ -986,6 +1041,59 @@ def check_mlp(
     else:
         report.add("mlp.backend", False, f"unsupported MLP backend: {backend}")
     report.facts["packages"] = package_versions
+
+    container_requested = any(
+        value is not None
+        for value in (container_image, container_root, container_pythonpath)
+    )
+    if container_requested:
+        container_facts: dict[str, Any] = {
+            "image_sha256": None,
+            "overlay_sha256": None,
+        }
+        report.facts["container"] = container_facts
+        if container_image is None or container_root is None or container_pythonpath is None:
+            report.add(
+                "mlp.container.provenance",
+                False,
+                "container provenance requires image, overlay root, and PYTHONPATH",
+            )
+        else:
+            image_path = container_image.expanduser()
+            image_digest, image_size, image_error = _container_image_sha256(image_path)
+            container_facts["image_sha256"] = image_digest
+            report.add(
+                "mlp.container.image",
+                image_digest is not None,
+                (
+                    f"container image SHA-256 recorded: {image_path}"
+                    if image_digest is not None
+                    else f"container image unavailable or could not be hashed: {image_path} ({image_error})"
+                ),
+                details={
+                    "path": str(image_path.resolve(strict=False)),
+                    "sha256": image_digest,
+                    "size_bytes": image_size,
+                },
+            )
+            overlay_digest, overlay_error = _container_overlay_sha256(
+                container_root.expanduser(), container_pythonpath
+            )
+            container_facts["overlay_sha256"] = overlay_digest
+            report.add(
+                "mlp.container.overlay",
+                overlay_digest is not None,
+                (
+                    "container overlay SHA-256 recorded"
+                    if overlay_digest is not None
+                    else f"container overlay unavailable or could not be hashed: {overlay_error}"
+                ),
+                details={
+                    "root": str(container_root.expanduser().resolve(strict=False)),
+                    "pythonpath": container_pythonpath.split(os.pathsep),
+                    "sha256": overlay_digest,
+                },
+            )
 
     cuda_available = False
     cuda_runtime = None
@@ -1219,6 +1327,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--writable-dir", action="append", default=[], type=Path)
     parser.add_argument("--backend", default="deepmd")
     parser.add_argument("--model", type=Path)
+    parser.add_argument("--container-image", type=Path)
+    parser.add_argument("--container-root", type=Path)
+    parser.add_argument("--container-pythonpath")
     parser.add_argument("--require-gpu", action="store_true")
     parser.add_argument(
         "--probe-poscar",
@@ -1268,6 +1379,9 @@ def main(argv: list[str] | None = None) -> int:
             require_compute_node=not args.allow_noncompute_probe,
             required_dirs=args.required_dir,
             writable_dirs=args.writable_dir,
+            container_image=args.container_image,
+            container_root=args.container_root,
+            container_pythonpath=args.container_pythonpath,
         )
     else:
         profiles = args.external_profile or ["gaussian", "vasp"]

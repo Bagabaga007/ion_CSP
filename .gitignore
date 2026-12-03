@@ -39,6 +39,7 @@ server_config
 *.yaml
 !simple_config.yaml
 !complete_config.yaml
+!config/example_remote_gpu_container_resources.yaml
 !examples/server/*
 !examples/example_1/*
 !examples/example_2/combo_1/*

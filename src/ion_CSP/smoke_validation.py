@@ -43,7 +43,7 @@ MAX_DIRECTORY_ENTRIES = 10_000
 MAX_CANDIDATE_COUNT = 100
 MAX_SMOKE_SITES = 200
 _INDEXED_NAME = re.compile(r"^(?:POSCAR|CONTCAR|OUTCAR)_(\d+)$")
-_SCREENED_CANDIDATE_ID = re.compile(r"^-?\d+(?:\.\d+)?_\d+$")
+_SCREENED_CANDIDATE_ID = re.compile(r"^(?:candidate|-?\d+(?:\.\d+)?)_\d+$")
 _OUTCAR_FATAL_MARKERS = (
     b"zbrent: fatal error",
     b"i refuse to continue with this sick job",

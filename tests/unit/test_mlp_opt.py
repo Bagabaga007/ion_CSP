@@ -4,6 +4,9 @@ import json
 from pathlib import Path
 import pytest
 import numpy as np
+from ase import Atoms
+from ase.calculators.calculator import Calculator, all_changes
+from ase.optimize import LBFGS as ASELBFGS
 from io import StringIO
 from unittest.mock import patch, MagicMock, ANY
 
@@ -16,6 +19,7 @@ sys.modules["deepmd.calculator"].DP = MagicMock()
 
 from ion_CSP.mlp_opt import (
     MLPWorkerError,
+    NonConvergedStructureError,
     _probe_calculator,
     _configure_thread_defaults,
     _is_supported_torch_version,
@@ -205,7 +209,7 @@ def test_get_indexes_non_digit_index(monkeypatch):
     monkeypatch.setattr("os.listdir", lambda _: test_files)
 
     def mock_exists(path):
-        return "CONTCAR_1" in path or "CONTCAR_10" in path
+        return Path(path).name in {"CONTCAR_1", "OUTCAR_1", "CONTCAR_10", "OUTCAR_10"}
 
     monkeypatch.setattr("os.path.exists", mock_exists)
 
@@ -239,6 +243,7 @@ def test_run_opt(
     mock_atoms.get_volume.return_value = 100.0
 
     mock_read_vasp.return_value = mock_atoms
+    mock_LBFGS.return_value.run.return_value = True
 
     # 运行优化
     run_opt(1)
@@ -280,6 +285,7 @@ def test_run_opt_with_existing_outcar(
     mock_atoms.get_masses.return_value = [28, 28]
     mock_atoms.get_volume.return_value = 100.0
     mock_read_vasp.return_value = mock_atoms
+    mock_LBFGS.return_value.run.return_value = True
 
     # 4. 调用 run_opt
     run_opt(index)
@@ -295,6 +301,56 @@ def test_run_opt_with_existing_outcar(
 
     # 7. 验证：原 OUTCAR 被移动，不再是原文件
     # 注意：我们没有实际创建 OUTCAR，但 mock_move 已验证行为
+
+
+@patch("ion_CSP.mlp_opt.read_vasp")
+@patch("ion_CSP.mlp_opt.UnitCellFilter")
+@patch("ion_CSP.mlp_opt.LBFGS")
+def test_run_opt_rejects_nonconverged_optimization_before_writing_outputs(
+    mock_LBFGS, mock_UnitCellFilter, mock_read_vasp, setup_test_environment
+):
+    """A step-limit exit must fail closed and produce no normal outputs."""
+    index = 9
+    poscar_path = os.path.join(setup_test_environment, f"POSCAR_{index}")
+    with open(poscar_path, "w") as f:
+        f.write("Mock POSCAR content")
+
+    mock_atoms = MagicMock()
+    mock_read_vasp.return_value = mock_atoms
+    mock_LBFGS.return_value.run.return_value = False
+
+    with pytest.raises(
+        RuntimeError,
+        match=r"POSCAR_9.*2000 steps.*target fmax=0\.03",
+    ):
+        run_opt(index)
+
+    mock_LBFGS.return_value.run.assert_called_once_with(fmax=0.03, steps=2000)
+    assert not os.path.exists(os.path.join(setup_test_environment, f"CONTCAR_{index}"))
+    assert not os.path.exists(os.path.join(setup_test_environment, f"OUTCAR_{index}"))
+
+
+def test_ase_lbfgs_reports_step_limit_nonconvergence_without_gpu():
+    """Pin the ASE contract used by run_opt: a step-limit exit is False."""
+
+    class HarmonicCalculator(Calculator):
+        implemented_properties = ["energy", "forces"]
+
+        def calculate(
+            self,
+            atoms=None,
+            properties=("energy",),
+            system_changes=all_changes,
+        ):
+            super().calculate(atoms, properties, system_changes)
+            positions = atoms.get_positions()
+            self.results["energy"] = float((positions**2).sum())
+            self.results["forces"] = -2.0 * positions
+
+    atoms = Atoms("H", positions=[[1.0, 0.0, 0.0]])
+    atoms.calc = HarmonicCalculator()
+
+    assert not ASELBFGS(atoms, logfile=None).run(fmax=1e-12, steps=0)
 
 
 # ==================== 测试 worker 诊断与实际计算探针 ====================
@@ -318,6 +374,24 @@ def test_worker_failure_is_json_serializable_and_keeps_traceback(monkeypatch):
     assert result["error_type"] == "UnpicklableTritonError"
     assert "TritonMissing" in result["message"]
     assert "UnpicklableTritonError" in result["traceback"]
+
+
+@patch("ion_CSP.mlp_opt.run_opt")
+def test_worker_propagates_nonconvergence_failure(mock_run_opt):
+    """A non-converged optimization must cross the worker boundary as failure."""
+    mock_run_opt.side_effect = NonConvergedStructureError(
+        "POSCAR_9: LBFGS optimization did not converge within "
+        "2000 steps (target fmax=0.03)."
+    )
+
+    result = _run_opt_worker((9, None, "deepmd", "./model.pt", None))
+
+    assert result["ok"] is False
+    assert result["index"] == 9
+    assert result["error_type"] == "NonConvergedStructureError"
+    assert "POSCAR_9" in result["message"]
+    assert "2000 steps" in result["message"]
+    assert "target fmax=0.03" in result["message"]
 
 
 @patch("ion_CSP.mlp_opt.run_opt")
@@ -589,6 +663,98 @@ def test_main_default_deepmd_uses_one_worker(
     )
     assert mock_run_opt.call_count == 2
     assert all(call.kwargs["calculator"] is calculator for call in mock_run_opt.call_args_list)
+
+
+@patch("ion_CSP.mlp_opt.get_indexes")
+@patch("ion_CSP.mlp_opt.run_opt")
+@patch("ion_CSP.mlp_opt._probe_calculator")
+def test_main_serial_records_nonconvergence_and_continues(
+    mock_probe,
+    mock_run_opt,
+    mock_get_indexes,
+):
+    """One exhausted LBFGS structure is recorded while later structures run."""
+    mock_get_indexes.return_value = [9, 10]
+    calculator = MagicMock(name="calculator")
+    mock_probe.return_value = calculator
+    mock_run_opt.side_effect = [
+        NonConvergedStructureError(
+            "POSCAR_9: LBFGS optimization did not converge within "
+            "2000 steps (target fmax=0.03)."
+        ),
+        None,
+    ]
+
+    with patch("ion_CSP.mlp_opt._verify_runtime_metadata"):
+        main()
+
+    assert [call.args[0] for call in mock_run_opt.call_args_list] == [9, 10]
+    assert all(call.kwargs["calculator"] is calculator for call in mock_run_opt.call_args_list)
+    failure_log = Path(sys.modules["ion_CSP.mlp_opt"].base_dir) / "mlp_worker_failures.jsonl"
+    records = [json.loads(line) for line in failure_log.read_text(encoding="utf-8").splitlines()]
+    assert len(records) == 1
+    assert records[0]["index"] == 9
+    assert records[0]["error_type"] == "NonConvergedStructureError"
+
+
+@patch("multiprocessing.get_context")
+@patch("ion_CSP.mlp_opt.get_indexes")
+def test_main_pool_records_nonconvergence_and_continues(mock_get_indexes, mock_get_context):
+    mock_get_indexes.return_value = [4, 5, 6]
+    mock_pool = MagicMock()
+    mock_get_context.return_value.Pool.return_value = mock_pool
+    mock_pool.apply.return_value = {"ok": True, "index": 4}
+    mock_pool.imap_unordered.return_value = [
+        {"ok": False, "index": 5, "error_type": "NonConvergedStructureError",
+         "message": "POSCAR_5: LBFGS optimization did not converge within 2000 steps (target fmax=0.03)."},
+        {"ok": True, "index": 6},
+    ]
+
+    main(["--workers", "2"])
+
+    mock_pool.close.assert_called_once()
+    mock_pool.terminate.assert_not_called()
+    failure_log = Path(sys.modules["ion_CSP.mlp_opt"].base_dir) / "mlp_worker_failures.jsonl"
+    records = [json.loads(line) for line in failure_log.read_text(encoding="utf-8").splitlines()]
+    assert len(records) == 1 and records[0]["index"] == 5
+
+
+def test_get_indexes_skips_recorded_nonconvergence_and_retries_unpaired(tmp_path):
+    for index in range(5):
+        (tmp_path / f"POSCAR_{index}").write_text("input")
+    (tmp_path / "CONTCAR_0").write_text("done")
+    (tmp_path / "OUTCAR_0").write_text("done")
+    (tmp_path / "CONTCAR_1").write_text("partial")
+    records = [
+        {"index": 2, "error_type": "RuntimeError",
+         "message": "POSCAR_2: LBFGS optimization did not converge within 2000 steps (target fmax=0.03)."},
+        {"index": 3, "error_type": "NonConvergedStructureError",
+         "message": "POSCAR_3: LBFGS optimization did not converge within 2000 steps (target fmax=0.03)."},
+        {"index": 4, "error_type": "RuntimeError", "message": "TritonMissing"},
+    ]
+    (tmp_path / "mlp_worker_failures.jsonl").write_text(
+        "\n".join(json.dumps(item) for item in records) + "\n"
+    )
+    assert get_indexes() == [1, 4]
+
+
+@patch("ion_CSP.mlp_opt.get_indexes")
+@patch("ion_CSP.mlp_opt.run_opt")
+@patch("ion_CSP.mlp_opt._probe_calculator")
+def test_nonconvergence_does_not_continue_if_record_cannot_be_saved(
+    mock_probe, mock_run_opt, mock_get_indexes
+):
+    mock_get_indexes.return_value = [9, 10]
+    mock_run_opt.side_effect = NonConvergedStructureError(
+        "POSCAR_9: LBFGS optimization did not converge within 2000 steps (target fmax=0.03)."
+    )
+    with (
+        patch("ion_CSP.mlp_opt._verify_runtime_metadata"),
+        patch("ion_CSP.mlp_opt._write_failure_record", return_value=False),
+    ):
+        with pytest.raises(RuntimeError, match="could not persist nonconvergence record"):
+            main()
+    assert mock_run_opt.call_count == 1
 
 
 @patch("multiprocessing.get_context")

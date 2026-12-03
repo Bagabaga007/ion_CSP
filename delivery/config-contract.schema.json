@@ -74,6 +74,10 @@
             "nodes": {"$ref": "#/$defs/positiveInteger"},
             "mlp_backend": {"enum": ["deepmd", "dpa4", "dpa4_ion_ft", "mattersim"]},
             "mlp_python": {"type": "string", "pattern": "^/"},
+            "mlp_container": {
+              "type": "boolean",
+              "description": "When true, resources.envs must provide the Apptainer runtime/image/root/PYTHONPATH plus 64-hex image and overlay provenance digests."
+            },
             "mlp_workers": {"$ref": "#/$defs/positiveInteger"},
             "mlp_preflight_receipt": {"type": "string", "pattern": "^/.*\\.json$"},
             "mlp_allow_unallocated_probe": {"type": "boolean"}
@@ -81,11 +85,29 @@
           "allOf": [
             {
               "if": {
-                "properties": {
-                  "mlp_backend": {"enum": ["deepmd", "dpa4", "dpa4_ion_ft"]}
-                }
+                "anyOf": [
+                  {"not": {"required": ["mlp_backend"]}},
+                  {
+                    "properties": {
+                      "mlp_backend": {"enum": ["deepmd", "dpa4", "dpa4_ion_ft"]}
+                    },
+                    "required": ["mlp_backend"]
+                  }
+                ]
               },
-              "then": {"required": ["mlp_python", "mlp_preflight_receipt"]}
+              "then": {
+                "required": ["mlp_preflight_receipt"],
+                "allOf": [
+                  {
+                    "if": {
+                      "properties": {"mlp_container": {"const": true}},
+                      "required": ["mlp_container"]
+                    },
+                    "then": {},
+                    "else": {"required": ["mlp_python"]}
+                  }
+                ]
+              }
             }
           ]
         },
