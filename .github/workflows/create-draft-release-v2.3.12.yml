@@ -1,5 +1,8 @@
 name: Create draft GitHub Release V2.3.12
 
+# One-time trigger for the verified V2.3.12 tag. This file is removed after
+# the draft release and its attached distributions are confirmed.
+
 on:
   push:
     branches:
