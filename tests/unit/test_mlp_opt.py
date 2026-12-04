@@ -2,6 +2,7 @@ import os
 import sys
 import json
 from pathlib import Path
+from types import ModuleType
 import pytest
 import numpy as np
 from ase import Atoms
@@ -13,9 +14,12 @@ from unittest.mock import patch, MagicMock, ANY
 # 在导入 mlp_opt 之前，深度模拟 torch.load 和 DP 类
 sys.modules["torch"] = MagicMock()
 sys.modules["torch"].load = MagicMock()
-sys.modules["deepmd"] = MagicMock()
-sys.modules["deepmd.calculator"] = MagicMock()
-sys.modules["deepmd.calculator"].DP = MagicMock()
+fake_deepmd = ModuleType("deepmd")
+fake_deepmd_calculator = ModuleType("deepmd.calculator")
+fake_deepmd_calculator.DP = MagicMock()
+fake_deepmd.calculator = fake_deepmd_calculator
+sys.modules["deepmd"] = fake_deepmd
+sys.modules["deepmd.calculator"] = fake_deepmd_calculator
 
 from ion_CSP.mlp_opt import (
     MLPWorkerError,
