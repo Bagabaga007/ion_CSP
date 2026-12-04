@@ -27,7 +27,7 @@ jobs:
     - name: Set up conda
       uses: conda-incubator/setup-miniconda@v4
       with:
-        auto-activate-base: false
+        auto-activate: false
         channels: conda-forge,defaults
 
     - name: Create environment
@@ -49,4 +49,14 @@ jobs:
   
     - name: Test with pytest
       run: |
-        conda run --name ion-csp-env pytest
+        set +e
+        conda run --name ion-csp-env pytest -q > pytest-output.log 2>&1
+        test_status=$?
+        set -e
+        if [ "$test_status" -ne 0 ]; then
+          failure_summary=$(grep -E '^(FAILED|ERROR) ' pytest-output.log | tail -n 20 | paste -sd ';' -)
+          echo "::error title=Conda pytest failures::${failure_summary:-pytest failed; see the job log}"
+          tail -n 120 pytest-output.log
+          exit "$test_status"
+        fi
+        tail -n 20 pytest-output.log
