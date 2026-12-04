@@ -3,6 +3,10 @@ name: Conda Environment Build
 on:
   release:
     types: [published]
+  push:
+    branches: [main]
+    paths:
+      - .github/release-trigger-v2.3.12
 
 jobs:
   build-linux:
