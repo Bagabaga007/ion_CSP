@@ -1,0 +1,55 @@
+name: Create draft GitHub Release V2.3.12
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - .github/workflows/create-draft-release-v2.3.12.yml
+
+permissions:
+  contents: write
+
+concurrency:
+  group: create-draft-release-v2.3.12
+  cancel-in-progress: false
+
+jobs:
+  create-draft-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the verified release tag
+        uses: actions/checkout@v7
+        with:
+          ref: V2.3.12
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+
+      - name: Build tagged source distributions
+        run: |
+          python -m pip install --upgrade build
+          python -m build
+          cd dist
+          sha256sum ion_csp-2.3.12-py3-none-any.whl ion_csp-2.3.12.tar.gz > SHA256SUMS.txt
+
+      - name: Create draft release and attach artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view V2.3.12 --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "A GitHub Release for V2.3.12 already exists; refusing to create a duplicate."
+            exit 1
+          fi
+          gh release create V2.3.12 \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag \
+            --draft \
+            --title "ion_CSP 2.3.12" \
+            --notes-file .github/release-notes-v2.3.12.md \
+            dist/ion_csp-2.3.12-py3-none-any.whl \
+            dist/ion_csp-2.3.12.tar.gz \
+            dist/SHA256SUMS.txt
+          echo "Draft release created for V2.3.12." >> "$GITHUB_STEP_SUMMARY"
